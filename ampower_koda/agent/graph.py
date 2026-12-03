@@ -36,6 +36,7 @@ from ampower_koda.agent import python_diagnostics
 from ampower_koda.agent import reasoning_catalog
 from ampower_koda.agent.advisor import Advisor, directive as advisor_directive
 from ampower_koda.agent import repair_budget
+from ampower_koda.agent import skills as agent_skills
 from ampower_koda.agent.run_control import (
     check_active, job_limit_stops_run, set_request_value,
     MODEL_TIMEOUT_SECONDS, MODEL_MAX_RETRIES, MODEL_TIME_RESERVE,
@@ -66,6 +67,9 @@ from ampower_koda.agent.execution_evidence import source_context, SourceMemory
 from ampower_koda.agent.history_prune import describe_call, drop_followups, prune_price, prune_rounds
 from ampower_koda.agent.prompts import get_review_prompt, get_system_prompt
 
+
+#: The model for a request that names none: the Agent Request form's own default.
+DEFAULT_MODEL = "gpt-6-luna"
 
 # Runaway guards, not work units: a turn ends when the model reports, and the
 # request-wide call budget bounds the whole run.
@@ -116,10 +120,10 @@ TOOL_FAILURE_PREFIXES = (
     "TESTS_FAILED", "SYNTAX_ERROR", "JAVASCRIPT_ERROR",
     "VALIDATION_UNAVAILABLE", "CALL_FAILED", "RUNTIME_UNAVAILABLE",
     "FIND_FAILED", "SEARCH_FAILED", "SUBMIT_FAILED", "EXPLORE_FAILED", "EXPLORE_UNAVAILABLE",
-    "RENDER_FAILED", "RENDER_UNAVAILABLE",
+    "RENDER_FAILED", "RENDER_UNAVAILABLE", "SKILLS_FAILED",
 )
 #: Tools whose failures say what to fix in the arguments, not a cause in the code.
-CAUSE_GUARD_EXEMPT = {"submit_plan", "explore"}
+CAUSE_GUARD_EXEMPT = {"submit_plan", "explore", "declare_work"}
 #: How the review notes that mean "carry on", not "fix a finding", begin. session.py keeps those
 #: in the implementation conversation, so the notes are built from these and never retyped.
 CALL_LIMIT_NOTE = "Implementation reached its call limit"
@@ -140,8 +144,9 @@ MAX_TOOL_RESULT_CHARS = 8000
 # A whole source file is read once (about 25k tokens at most) rather than in slices.
 MAX_READ_RESULT_CHARS = 80000
 # Searches and outlines bound themselves and say what they left out; the generic
-# cap would cut them without saying so.
-SELF_BOUNDED_TOOLS = {"read_file", "search_code", "get_file_outline", "check_page"}
+# cap would cut them without saying so. declare_work returns a few whole skills, and a
+# skill with its middle cut out is worse than none.
+SELF_BOUNDED_TOOLS = {"read_file", "search_code", "get_file_outline", "check_page", "declare_work"}
 FIND_CODE_HITS = 8
 FIND_CODE_EXCERPT_CHARS = 160
 # A result fetched with a purpose is read by a bare model call and the conversation
@@ -606,7 +611,7 @@ def _side_agent_reasoning_effort(fieldname: str, default: str) -> str:
     return setting if setting in EFFORT_LEVELS else default
 
 
-def _get_llm(provider: str = "OpenAI", model: str = "gpt-4o-mini", session_id: str = "",
+def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: str = "",
              reasoning_effort: str | None = None):
     """Build the chat model for the given provider and model.
 
@@ -615,7 +620,7 @@ def _get_llm(provider: str = "OpenAI", model: str = "gpt-4o-mini", session_id: s
     that sticky routing. Other providers ignore it.
     """
     provider = (provider or "OpenAI").strip()
-    model = (model or "gpt-4o-mini").strip()
+    model = (model or DEFAULT_MODEL).strip()
     if provider == "Gemini":
         from ampower_koda.agent.gemini_chat import GeminiChat
         # Google's retry setting counts attempts, including the initial call.
@@ -942,6 +947,30 @@ def tool_reader(provider: str, model: str, request_name: str = ""):
     return lambda messages: _invoke_limited(llm, messages, READER_OUTPUT_TOKENS)
 
 
+def skill_declarer(state: dict, stage: str):
+    """declare_work for one phase: ``declare(work) -> text``.
+
+    A bare call (low effort, no tools) reads the model's description of its work against the
+    names and summaries of the skills for ``stage``; the text of the ones it names is the answer.
+    A failed call picks nothing: no skill is a usable answer.
+    """
+    request_name = state.get("request_name", "")
+    reader = tool_reader(state.get("ai_provider", "OpenAI"), state.get("ai_model", DEFAULT_MODEL), request_name)
+
+    def ask(system: str, prompt: str) -> str:
+        try:
+            reply = reader([SystemMessage(content=system), HumanMessage(content=prompt)])
+        except Exception:  # noqa: BLE001 - no skill is a usable answer; stops are BaseException
+            log_agent_error("Agent Graph: skill picker", f"request={request_name}\n{frappe.get_traceback()}")
+            return ""
+        tokens = _charge_side_call(request_name, reply)
+        answer = _llm_response_text(reply).strip()
+        _publish_agent_log(request_name, "skill_picker", answer=answer[:200], tokens=tokens)
+        return answer
+
+    return lambda work: agent_skills.declare_work(work, stage, ask)
+
+
 #: Tokens that calls outside a running tool loop (explore, the plan check) charged to a
 #: request. The loop adds them to its own total, so its next write does not undercount.
 _SIDE_TOKENS: dict[str, int] = {}
@@ -950,6 +979,31 @@ _SIDE_TOKENS: dict[str, int] = {}
 def add_side_tokens(request_name: str, tokens: int) -> None:
     if request_name and tokens > 0:
         _SIDE_TOKENS[request_name] = _SIDE_TOKENS.get(request_name, 0) + int(tokens)
+
+
+def _charge_side_call(request_name: str, reply) -> int:
+    """Charge one helper reply that no tool loop accounts for, and return its tokens.
+
+    The tokens wait as side tokens for the loop's next total. The cost and the cache counts are
+    written now: the loop adds side tokens as a bare number and would never record them.
+    """
+    usage = getattr(reply, "usage_metadata", None) or {}
+    tokens = int(usage.get("total_tokens") or 0)
+    add_side_tokens(request_name, tokens)
+    if not request_name or not usage:
+        return tokens
+    details = usage.get("input_token_details") or {}
+    # The total is written back unchanged: the running loop owns it.
+    recorded_total = int(frappe.db.get_value("Agent Request", request_name, "tokens_used") or 0)
+    _persist_token_usage(
+        request_name,
+        recorded_total,
+        input_tokens=int(usage.get("input_tokens") or 0),
+        cache_read_tokens=int(details.get("cache_read") or 0),
+        cache_write_tokens=cache_write_tokens(details),
+        cost_delta=provider_cost(reply),
+    )
+    return tokens
 
 
 def _output_share(window: int, wanted: int) -> int:
@@ -1098,7 +1152,7 @@ def _make_tools(app_name: str, read_only: bool = False, *, before=None, file_mov
 
     The catalogue is the same in every phase (tools precede messages in cache keys),
     so read-only safety is enforced here, not by hiding schemas. A session adds
-    ``submit_plan`` and ``explore``.
+    ``submit_plan``, ``explore`` and ``declare_work``.
 
     Writes are bounded by the app root only. A task's ``files`` list tells the
     implementer where to start; it is not a permission list, so a change the
@@ -1493,7 +1547,7 @@ def _make_tools(app_name: str, read_only: bool = False, *, before=None, file_mov
         return catalogue
 
     # A session keeps one catalogue in every phase (tools precede messages in
-    # the provider's cache key); each phase decides what these two may do.
+    # the provider's cache key); each phase decides what these three may do.
     plan_sink, explorer = session.get("plan_sink"), session.get("explorer")
 
     def submit_plan_call(plan, findings: str = "") -> str:
@@ -1520,7 +1574,21 @@ def _make_tools(app_name: str, read_only: bool = False, *, before=None, file_mov
             return "EXPLORE_UNAVAILABLE: search and read directly."
         return explorer(question)
 
-    return [*catalogue, submit_plan, explore]
+    # The description is the same in every phase, so the catalogue keeps its cached prefix; each
+    # phase's declarer picks among that phase's skills.
+    declarer = session.get("skill_declarer")
+
+    @tool
+    def declare_work(work: str) -> str:
+        """Once you know what this phase involves, describe the work in a sentence or two: what you
+        will plan, build or review and how, for example "a Desk page with a filter bar and a chart, fed
+        by a new whitelisted endpoint that totals Stock Ledger Entry by warehouse". A helper picks
+        guidance for doing that work well and returns it."""
+        if declarer is None:
+            return "No guidance is available here; carry on."
+        return declarer(work)
+
+    return [*catalogue, submit_plan, explore, declare_work]
 
 
 # Tool-calling loop with detailed realtime logging
@@ -2353,7 +2421,7 @@ def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool,
     try:
         app_name = state.get("target_app_name", "")
         provider = state.get("ai_provider", "OpenAI")
-        model = state.get("ai_model", "gpt-4o-mini")
+        model = state.get("ai_model", DEFAULT_MODEL)
         request_name = state.get("request_name", "")
 
         remaining = state.get("tool_rounds_limit", 1000) - state.get("tool_rounds_used", 0)
@@ -2633,7 +2701,7 @@ def _plan_budget(provider: str, state: dict | None = None) -> dict:
     """
     state = state or {}
     try:
-        window, _ = koda_core.request_limits(state.get("target_app_name", ""), state.get("ai_model", "gpt-4o-mini"))
+        window, _ = koda_core.request_limits(state.get("target_app_name", ""), state.get("ai_model", DEFAULT_MODEL))
     except Exception:  # noqa: BLE001 - an unknown window only limits growth, never the call
         window = 0
     return {"max_tokens": _plan_output_tokens(provider), "window": int(window or 0), "ceiling": 0}
@@ -2741,7 +2809,7 @@ def _unpack_structured_plan(result) -> tuple[object, dict]:
 
 def _check_plan_input(state: dict, messages: list, schema: dict, budget: dict) -> None:
     estimate = estimate_messages(messages) + serialized_tokens(schema)
-    window, ceiling = koda_core.request_limits(state.get("target_app_name", ""), state.get("ai_model", "gpt-4o-mini"))
+    window, ceiling = koda_core.request_limits(state.get("target_app_name", ""), state.get("ai_model", DEFAULT_MODEL))
     limit = input_limit(window, budget["max_tokens"], ceiling)
     if estimate > limit:
         raise ValueError(f"Planning context exceeds the input budget ({estimate:,} > {limit:,} tokens).")
@@ -2877,7 +2945,7 @@ def _amend_plan_for_blocker(state: dict, completion: dict) -> tuple[dict | None,
                 "plan_amendments": spent + 1, "plan_last_blocker": blocker_key, "tokens_used": tokens_used,
                 "plan_scope_repairs": [*(state.get("plan_scope_repairs") or []), *completed.repairs],
             }, "Completed the already-approved rename's file scope without another model call. Retrying."
-        llm = _get_llm(provider=provider, model=state.get("ai_model", "gpt-4o-mini"), session_id=request_name)
+        llm = _get_llm(provider=provider, model=state.get("ai_model", DEFAULT_MODEL), session_id=request_name)
         budget = _plan_budget(provider, state)
         candidates_for = _plan_path_candidates(app_name)
         blocker = " ".join(
@@ -3513,8 +3581,9 @@ def review_node(state: dict) -> dict:
                 max_rounds=MAX_TOOL_ROUNDS_REVIEW if recovery_pass == 0 else MAX_TOOL_ROUNDS_REVIEW_RECOVERY,
                 history=history,
                 # The same catalogue as planning and implementation, so the review
-                # reuses the cached tools+system prefix; both session tools refuse here.
-                session={"plan_sink": None, "explorer": None, "shared_context": True},
+                # reuses the cached tools+system prefix; submit_plan and explore refuse here.
+                session={"plan_sink": None, "explorer": None, "shared_context": True,
+                         "skill_declarer": skill_declarer(state, "review")},
             )
             updates.update(turn_updates)
             updates.pop("_write_baseline", None)
