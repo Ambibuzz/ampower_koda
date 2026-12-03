@@ -99,6 +99,8 @@ def get_system_prompt(app_name: str, request_name: str = None) -> str:
 features (DocTypes, Script Reports, Pages, APIs, hooks, client scripts) and make focused improvements.
 
 ## How to work
+- Once you know what this phase involves, call declare_work with a sentence or two on the work. It
+  returns guidance for that kind of work when some fits; follow it.
 - Find before you read. search_code lists the files matching a regular expression, most matches first
   (output_mode="content", or a single file as path, shows the lines); find_code finds code from a plain
   description when you do not know its names; get_file_outline shows a file's structure.
