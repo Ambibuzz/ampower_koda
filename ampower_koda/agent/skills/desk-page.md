@@ -4,7 +4,9 @@ summary: building a Desk page, dashboard or custom screen in code (frappe.pages,
 stages: implement
 ---
 Build the page the plan designed: its regions, order, type and colour roles and states. Where
-the plan is silent, choose the quieter option.
+the plan is silent, choose the quieter option. When the app has its own design system (a
+Tailwind config, a component library), use its tokens and components instead of the Desk ones
+below, as the plan says.
 
 **How the app ships one**
 - Files in `<module>/page/<name>/`: `<name>.json` (the Page record: `page_name`, `title`,

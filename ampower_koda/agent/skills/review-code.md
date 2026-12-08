@@ -58,7 +58,7 @@ check_page for a screen. Each finding names its criterion and is one of:
   that checks which calls were made instead of the result.
 
 **Report in the verdict**
-- Every issue has a severity; an issue without one blocks. Start its text with "plan:" or "app:".
+- Every issue has a severity; an issue without one blocks.
 - Plan findings carry their criterion; an unmet criterion needs a P0 or P1 issue. App findings
   carry no criterion and are P2 or P3, unless they cause a plan finding or fall under P1 above.
   Never mark a criterion unmet for an app finding.

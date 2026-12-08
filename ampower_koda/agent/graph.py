@@ -963,12 +963,19 @@ def skill_declarer(state: dict, stage: str):
         except Exception:  # noqa: BLE001 - no skill is a usable answer; stops are BaseException
             log_agent_error("Agent Graph: skill picker", f"request={request_name}\n{frappe.get_traceback()}")
             return ""
-        tokens = _charge_side_call(request_name, reply)
+        # A failed charge must not throw away a good pick.
+        try:
+            tokens = _charge_side_call(request_name, reply)
+        except Exception:  # noqa: BLE001 - stops are BaseException
+            log_agent_error("Agent Graph: skill picker charge", f"request={request_name}\n{frappe.get_traceback()}")
+            tokens = 0
         answer = _llm_response_text(reply).strip()
         _publish_agent_log(request_name, "skill_picker", answer=answer[:200], tokens=tokens)
         return answer
 
-    return lambda work: agent_skills.declare_work(work, stage, ask)
+    # One declarer serves one phase, so the skills it has sent are remembered for that phase.
+    given_skills = set()
+    return lambda work: agent_skills.declare_work(work, stage, ask, given_skills)
 
 
 #: Tokens that calls outside a running tool loop (explore, the plan check) charged to a

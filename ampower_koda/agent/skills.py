@@ -175,12 +175,22 @@ def pick_skills(work: str, stage: str, ask, skills: list[Skill] | None = None,
     return picked[:limit]
 
 
-def declare_work(work: str, stage: str, ask) -> str:
-    """declare_work's answer: the text of the skills that fit the described work in this phase."""
+def declare_work(work: str, stage: str, ask, given: set[str] | None = None) -> str:
+    """declare_work's answer: the text of the skills that fit the described work in this phase.
+
+    ``given`` holds the names already returned in this phase. A skill is sent once, so a model
+    that calls again does not pile the same guidance into the conversation.
+    """
     work = str(work or "").strip()
     if not work:
         return "SKILLS_FAILED: describe the work in a sentence or two: what you will do, and how."
     picked = pick_skills(work, stage, ask)
     if not picked:
         return "No guidance fits that work; carry on."
-    return render_skills(picked)
+    if given is None:
+        given = set()
+    new_skills = [skill for skill in picked if skill.name not in given]
+    if not new_skills:
+        return "The guidance for that work was already given above; carry on."
+    given.update(skill.name for skill in new_skills)
+    return render_skills(new_skills)

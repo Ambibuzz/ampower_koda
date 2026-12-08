@@ -62,6 +62,5 @@ it look like it belongs in Desk. Two axes, reported apart: the approved design, 
 - P3: taste.
 
 **Report**
-- Begin each issue with "design:" or "craft:". For each: the screen and region, what you did or
-  the CSS line you read, what you saw, what the plan or the standard says, and the fix in one
-  line.
+- For each issue: the screen and region, what you did or the CSS line you read, what you saw,
+  what the plan or the standard says, and the fix in one line.
