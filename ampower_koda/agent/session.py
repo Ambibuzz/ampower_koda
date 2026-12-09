@@ -197,7 +197,7 @@ def plan_node(state: dict) -> dict:
     logs = graph._log_stage(state, "Planning", "started",
                             "Revising the plan from feedback" if feedback else "Investigating in one session")
     provider = state.get("ai_provider", "OpenAI")
-    model = state.get("ai_model", "gpt-4o-mini")
+    model = state.get("ai_model", graph.DEFAULT_MODEL)
     app_name = state.get("target_app_name", "")
     try:
         llm = graph._get_llm(provider=provider, model=model, session_id=request_name)
@@ -232,6 +232,7 @@ def plan_node(state: dict) -> dict:
         sink = PlanSink(state, None if feedback else coverage)
         prompt = history["task_prompt"]
         session = {"plan_sink": sink, "explorer": _explorer(state, llm, provider, request_name),
+                   "skill_declarer": graph.skill_declarer(state, "plan"),
                    "stop_when": lambda: sink.plan is not None}
         updates = graph._run_agent_turn(state, "Planning", prompt, read_only_tools=True,
                                         max_rounds=PLAN_ROUNDS, history=history, session=session)
@@ -545,12 +546,13 @@ def implement_node(state: dict) -> dict:
                                         "continue from them:\n" + (applied or "(no changes yet)"))
 
     provider = state.get("ai_provider", "OpenAI")
-    model = state.get("ai_model", "gpt-4o-mini")
+    model = state.get("ai_model", graph.DEFAULT_MODEL)
     llm = graph._get_llm(provider=provider, model=model, session_id=request_name)
     # Saved at start, after every round and on interrupt, so a resume never continues an older one.
     work = _path(request_name, kind)
     prior = work.read_bytes() if work.is_file() else None
     session = {"plan_sink": None, "explorer": _explorer(state, llm, provider, request_name),
+               "skill_declarer": graph.skill_declarer(state, "implement"),
                "after_round": lambda: save(request_name, history, kind),
                # A repair opens like the review: the request, plan context and findings as one shared message.
                "shared_context": kind == REPAIR}
