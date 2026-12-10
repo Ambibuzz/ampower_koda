@@ -1476,7 +1476,8 @@ def _make_tools(app_name: str, read_only: bool = False, *, before=None, file_mov
             if dropped:
                 return (f"WRITE_FAILED: {path} was copied from {reference}; this rewrite no longer calls "
                         + ", ".join(dropped) + ". Keep every server call, its parameters and the states "
-                        "around it (loading, empty, error) when you redesign the page.")
+                        "around it (loading, empty, error) when you redesign the page. If the approved plan "
+                        "removes one of these calls, remove it with edit_file first, then rewrite.")
         return source_feedback(remember(full, agent_tools.write_file(app_name, path, content)), path)
 
     @tool
