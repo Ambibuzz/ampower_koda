@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 
 from ..constants import MAX_TURN_TOKENS_MARGINAL, MAX_TURN_TOKENS_OBSERVED
@@ -100,16 +101,28 @@ def late_tool_call() -> Decision:
     return Decision(stop=True, reason="tool call after the budget closed")
 
 
+def _substantial_lines(text: str) -> Iterator[str]:
+    """Each line, stripped, that is long enough to count as evidence."""
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if len(stripped) >= EVIDENCE_MIN_LINE:
+            yield stripped
+
+
 def evidence_yield(text: str, seen: set[str]) -> int:
     """Characters on substantial lines this turn has not seen before."""
     novel = 0
-    for line in text.split("\n"):
-        stripped = line.strip()
-        if len(stripped) < EVIDENCE_MIN_LINE or stripped in seen:
+    for line in _substantial_lines(text):
+        if line in seen:
             continue
-        seen.add(stripped)
-        novel += len(stripped)
+        seen.add(line)
+        novel += len(line)
     return novel
+
+
+def evidence_size(text: str) -> int:
+    """Characters on substantial lines, seen or not: the total ``evidence_yield`` is a share of."""
+    return sum(len(line) for line in _substantial_lines(text))
 
 
 def is_dry(novel: int, total: int) -> bool:

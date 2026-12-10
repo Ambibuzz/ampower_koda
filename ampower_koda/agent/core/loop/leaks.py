@@ -18,6 +18,11 @@ CORRECTION = (
     "message. Call the tool properly, or answer without it."
 )
 
+#: Corrections sent for consecutive unrecoverable leaks; the next one ends the turn,
+#: since a model that ignores two corrections would spend every remaining round leaking.
+MAX_LEAK_NUDGES = 2
+REPEATED_LEAK_STOP = "tool calls kept leaking as text"
+
 
 @dataclass(frozen=True, slots=True)
 class Leak:

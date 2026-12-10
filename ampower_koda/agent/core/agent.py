@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .budget.allocator import allocate
 from .budget.request import MESSAGE_OVERHEAD, cleanup_target, input_limit, serialized_tokens
@@ -190,6 +190,7 @@ def _rounds(state, *, working, model, model_id, host, role_prompt,
     forced = False
     pending_nudge = None
     last_text = ""
+    leak_nudges = 0
 
     for _ in range(state.meters.max_rounds):
         decision = gates.check(state.meters)
@@ -222,11 +223,14 @@ def _rounds(state, *, working, model, model_id, host, role_prompt,
         state.marker = request.plan.marker
         state.marker_prefix = (request.transcript.blocks[:state.marker.index + 1]
                                if state.marker is not None else ())
-        text, leaked = _degleak(turn, state)
-        if text:
+        degleaked = _degleak(turn, state)
+        text = degleaked.text
+        if degleaked.unrecovered:
+            # Kept as written, so the correction that follows refers to something the model can see.
+            state.transcript = _append(state.transcript, "assistant", turn.text)
+        elif text:
             state.transcript = _append(state.transcript, "assistant", text)
-            if text is not leaks.CORRECTION:
-                last_text = text
+            last_text = text
 
         if turn.stopped_at_limit:
             limit = gates.after_max_tokens(state.meters)
@@ -239,8 +243,17 @@ def _rounds(state, *, working, model, model_id, host, role_prompt,
             state.meters = _advance(state.meters)
             continue
 
-        calls = turn.calls or leaked
+        calls = turn.calls or degleaked.calls
         if not calls:
+            if degleaked.unrecovered:
+                if leak_nudges == leaks.MAX_LEAK_NUDGES:
+                    state.answer = _salvage(state, last_text, leaks.REPEATED_LEAK_STOP)
+                    state.stop_reason = leaks.REPEATED_LEAK_STOP
+                    return state
+                leak_nudges += 1
+                pending_nudge = leaks.CORRECTION
+                state.meters = _advance(state.meters)
+                continue
             if not text:
                 # Neither an answer nor a call: never "answered". What the ledger holds is still
                 # reported; with no findings the answer stays empty.
@@ -254,18 +267,24 @@ def _rounds(state, *, working, model, model_id, host, role_prompt,
             state.stop_reason = late.reason
             return state
 
-        novel = _dispatch(state, calls, host=host,
-                          provider_context_json=turn.provider_context_json)
-        state.meters = state.meters.next_round(dry=gates.is_dry(novel, max(novel, 1)))
+        leak_nudges = 0
+        novel, returned = _dispatch(state, calls, host=host,
+                                    provider_context_json=turn.provider_context_json)
+        state.meters = state.meters.next_round(dry=gates.is_dry(novel, returned))
 
     state.stop_reason = "rounds exhausted"
     state.answer = _salvage(state, last_text, "rounds exhausted")
     return state
 
 
-def _dispatch(state, calls: Sequence[ToolCall], *, host, provider_context_json='') -> int:  # noqa: ANN001
-    """Run every call in emission order, distilling each result as it lands."""
+def _dispatch(state, calls: Sequence[ToolCall], *, host, provider_context_json='') -> tuple[int, int]:  # noqa: ANN001
+    """Run every call in emission order, distilling each result as it lands.
+
+    Returns the round's novel evidence and everything it returned, both measured as
+    characters on substantial lines, so ``is_dry`` compares like with like.
+    """
     novel = 0
+    returned = 0
     state.fresh_calls = frozenset(call.id for call in calls)
     for index, call in enumerate(calls):
         state.calls = (*state.calls, call.tool)
@@ -279,6 +298,7 @@ def _dispatch(state, calls: Sequence[ToolCall], *, host, provider_context_json='
 
         suppressed = state.memo.check_call(call.tool, call.arguments)
         if suppressed is not None:
+            returned += gates.evidence_size(suppressed.text)
             state.transcript = _append(
                 state.transcript, "user", suppressed.text, kind="tool_result",
                 tool=call.tool, call_id=call.id, detail=call.detail,
@@ -294,6 +314,7 @@ def _dispatch(state, calls: Sequence[ToolCall], *, host, provider_context_json='
 
         duplicate = state.memo.check_result(call.tool, outcome.text)
         text = duplicate.text if duplicate is not None else outcome.text
+        returned += gates.evidence_size(text)
         if duplicate is None:
             state.memo.record_result(outcome.text, len(state.transcript.blocks))
             novel += gates.evidence_yield(outcome.text, state.seen)
@@ -304,10 +325,7 @@ def _dispatch(state, calls: Sequence[ToolCall], *, host, provider_context_json='
             tool=call.tool, call_id=call.id, detail=call.detail, entry_id=entry_id,
         )
 
-        if call.tool not in dedupe.REPLAYABLE:
-            state.memo.clear()
-
-    return novel
+    return novel, returned
 
 
 def _salvage(state, body: str, reason: str) -> str:  # noqa: ANN001
@@ -444,17 +462,33 @@ def _prepare_request(state, *, working, model, model_id, role, max_output_tokens
     return None
 
 
-def _degleak(turn: ModelTurn, state) -> tuple[str, tuple[ToolCall, ...]]:  # noqa: ANN001
+@dataclass(frozen=True, slots=True)
+class _Degleaked:
+    """A turn's text once any tool call leaked into it as prose is taken out."""
+
+    text: str = ""
+    """The text that may stand as the answer."""
+    calls: tuple[ToolCall, ...] = ()
+    """The calls recovered from the prose."""
+    unrecovered: bool = False
+    """A leaked call could not be recovered; the turn's text is then no answer at all."""
+
+
+def _degleak(turn: ModelTurn, state) -> _Degleaked:  # noqa: ANN001
     """A tool call written as prose is not a tool call."""
     if not leaks.detect(turn.text):
-        return turn.text, ()
+        return _Degleaked(text=turn.text)
 
     leak = leaks.recover(turn.text, frozenset(TOOL_NAMES))
     state.notes = (*state.notes, leak.detail or f"recovered a leaked {leak.tool} call")
     if not leak.recovered:
-        return leaks.CORRECTION, ()
-    return "", (ToolCall(id=f"leak-{state.meters.round_index}", tool=leak.tool,
-                         arguments=dict(leak.arguments or {})),)
+        return _Degleaked(unrecovered=True)
+    recovered_call = ToolCall(
+        id=f"leak-{state.meters.round_index}",
+        tool=leak.tool,
+        arguments=dict(leak.arguments or {}),
+    )
+    return _Degleaked(calls=(recovered_call,))
 
 
 def _plan(state, *, model_id, role):  # noqa: ANN001

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .dedupe import REPLAYABLE, Memo, Suppressed, canonical
+from .dedupe import Memo, Suppressed, canonical
 from .gates import (
     DRY_ROUNDS_LIMIT,
     Decision,
@@ -20,7 +20,6 @@ __all__ = [
     "CORRECTION",
     "DRY_ROUNDS_LIMIT",
     "LEAK_MARKER",
-    "REPLAYABLE",
     "Decision",
     "Leak",
     "Memo",
