@@ -148,26 +148,65 @@ def renamed_sources(file_moves: list[dict], read_current) -> set[str]:
     return allowed
 
 
-def _parse_completion_report(text: str) -> tuple[dict, str]:
-    """Return the canonical report and why parsing failed, if it did."""
-    try:
-        payload = json.loads(text or "")
-    except (ValueError, TypeError):
-        return {}, ("The reply is not a JSON object. Reply with only the JSON report: "
-                    '{"status": "complete"|"blocked", "summary": "...", "behavior": [...], '
-                    '"verification": [...], "unverified": [...]}.')
-    if not isinstance(payload, dict):
-        return {}, "The reply must be a single JSON object, not a list or scalar."
+def extract_json_object(text: str, required_key: str, accept=None) -> dict | None:
+    """Pull a top-level JSON object holding ``required_key`` out of a model's reply.
+
+    The whole reply, fenced blocks and prose are scanned alike. Objects nested in
+    another are never candidates: a record quoted in the reply, such as
+    ``{"message": {"status": "Paid"}}``, can hold the same key. The last object
+    ``accept`` approves wins; when none is approved, the last object holding the key.
+    """
+    text = text or ""
+    decoder = json.JSONDecoder()
+    last_accepted = None
+    last_holding_key = None
+    position = text.find("{")
+    while position != -1:
+        try:
+            parsed, end = decoder.raw_decode(text, position)
+        except ValueError:
+            position = text.find("{", position + 1)
+            continue
+        if isinstance(parsed, dict) and required_key in parsed:
+            last_holding_key = parsed
+            if accept is None or accept(parsed):
+                last_accepted = parsed
+        # Continue after the object, so nothing nested in it is considered.
+        position = text.find("{", end)
+    if last_accepted is not None:
+        return last_accepted
+    return last_holding_key
+
+
+def _report_problem(payload: dict) -> str:
+    """Why a parsed completion report is not usable, or "" when it is."""
     if payload.get("status") not in ("complete", "blocked"):
-        return {}, 'The "status" field must be exactly "complete" or "blocked".'
+        return 'The "status" field must be exactly "complete" or "blocked".'
     if not isinstance(payload.get("summary"), str) or not payload["summary"].strip():
-        return {}, 'The "summary" field must be a non-empty string.'
+        return 'The "summary" field must be a non-empty string.'
     for key in ("behavior", "verification", "unverified"):
         values = payload.get(key)
         if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
-            return {}, f'The "{key}" field must be a list of non-empty strings (use [] when there are none).'
+            return f'The "{key}" field must be a list of non-empty strings (use [] when there are none).'
     if payload["status"] == "complete" and not payload["behavior"]:
-        return {}, 'A "complete" report must list at least one entry under "behavior".'
+        return 'A "complete" report must list at least one entry under "behavior".'
+    return ""
+
+
+def _is_usable_report(payload: dict) -> bool:
+    return not _report_problem(payload)
+
+
+def _parse_completion_report(text: str) -> tuple[dict, str]:
+    """Return the canonical report and why parsing failed, if it did."""
+    payload = extract_json_object(text, "status", accept=_is_usable_report)
+    if payload is None:
+        return {}, ('The reply holds no JSON object with a "status" field. Reply with only the JSON report: '
+                    '{"status": "complete"|"blocked", "summary": "...", "behavior": [...], '
+                    '"verification": [...], "unverified": [...]}.')
+    problem = _report_problem(payload)
+    if problem:
+        return {}, problem
     return {
         key: payload[key]
         for key in ("status", "summary", "behavior", "verification", "unverified")

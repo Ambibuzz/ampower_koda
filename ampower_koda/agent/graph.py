@@ -61,7 +61,7 @@ from ampower_koda.agent.plan_contract import (
 )
 from ampower_koda.agent.checks import run_health_checks, run_query_schema_checks, CheckResult, HealthReport
 from ampower_koda.agent.execution_contract import (
-    completion_report_problem,
+    completion_report_problem, extract_json_object,
     load_plan, read_snapshot, change_evidence, review_decision, completion_report, revision, renamed_sources,
 )
 from ampower_koda.agent.execution_evidence import source_context, SourceMemory
@@ -325,36 +325,6 @@ def _review_recovery_reason(decision: str, notes: str, payload, criteria: list[s
     return "Your verdict was rejected: " + (notes or "invalid format") + (
         f" Expected exactly {len(criteria)} evidence entries, criteria numbered 1..{len(criteria)}."
     )
-
-
-def _extract_review_json(text: str) -> dict | None:
-    """Pull a {"review_passed": ...} object out of the model's response.
-
-    Tries, in order: the whole response as JSON, a ```json fenced block,
-    then the last such object embedded in prose (nested objects included).
-    """
-    candidates = [text.strip()]
-    fence_match = _re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, _re.DOTALL)
-    if fence_match:
-        candidates.append(fence_match.group(1))
-
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(parsed, dict) and "review_passed" in parsed:
-            return parsed
-
-    decoder, found = json.JSONDecoder(), None
-    for match in _re.finditer(r"\{", text):
-        try:
-            parsed, _ = decoder.raw_decode(text, match.start())
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and "review_passed" in parsed:
-            found = parsed
-    return found
 
 
 # LLM factory — supports OpenAI, OpenRouter, Gemini and Claude
@@ -2454,7 +2424,8 @@ def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool,
     retained tool rounds of the previous one instead of starting cold.
 
     ``session`` runs the turn as one phase of the request-long conversation, extending one
-    cached prefix. Keys: ``plan_sink``, ``explorer``, ``stop_when``, ``after_round``.
+    cached prefix. Keys: ``plan_sink``, ``explorer``, ``stop_when``, ``after_round``,
+    ``validate_final`` (the final reply's format check; Implementing defaults to the completion report's).
     """
     before = dict(state.get("execution_baseline") or {}) if not read_only_tools else {}
     file_moves = []
@@ -2519,6 +2490,9 @@ def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool,
         shared_context = (_shared_request_context(state)
                           if state.get("execution_tasks") and (session is None or session.get("shared_context"))
                           else "")
+        validate_final = (session or {}).get("validate_final")
+        if validate_final is None and phase == "Implementing":
+            validate_final = completion_report_problem
         content, tool_edited_paths, total_tokens, rounds_used, exhausted = _run_tool_calling_loop(
             llm, tools, system_prompt, prompt,
             request_name=request_name,
@@ -2528,7 +2502,7 @@ def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool,
             require_writes=not read_only_tools,
             progress=progress,
             history=history,
-            validate_final=completion_report_problem if phase == "Implementing" else None,
+            validate_final=validate_final,
             shared_context=shared_context,
             cache_phase=phase.lower(),
             advisor=_implementation_advisor(state, provider, model, request_name)
@@ -3644,6 +3618,34 @@ def review_node(state: dict) -> dict:
         history["reviewed_content"] = dict(reviewed_content)
         decision, notes = "invalid", ""
         prior_unmet = set()
+
+        def unresolved_findings_problem(verdict: dict) -> str:
+            """Why a verdict that flips an earlier unmet criterion to satisfied lacks its resolution, or ""."""
+            if not prior_unmet:
+                return ""
+            now_satisfied = {e["criterion"] for e in verdict["evidence"] if e["status"] == "satisfied"}
+            resolved = verdict.get("resolved_findings", [])
+            valid_resolutions = isinstance(resolved, list) and all(
+                isinstance(item, dict) and type(item.get("criterion")) is int
+                and isinstance(item.get("explanation"), str) and item["explanation"].strip()
+                for item in resolved
+            )
+            resolved_ids = {item["criterion"] for item in resolved} if valid_resolutions else set()
+            unresolved = sorted((prior_unmet & now_satisfied) - resolved_ids)
+            if not unresolved:
+                return ""
+            return ("Earlier unmet criteria " + ", ".join(str(number) for number in unresolved)
+                    + " are now satisfied without resolution evidence: add resolved_findings "
+                    '[{"criterion": N, "explanation": "current source evidence resolving it"}] for each.')
+
+        def review_format_problem(text: str) -> str:
+            """Why a final reply is no well-formed verdict; missing evidence is left to the recovery pass."""
+            verdict = extract_json_object(text, "review_passed")
+            verdict_decision, verdict_notes = review_decision(verdict, criteria)
+            if verdict_decision == "invalid":
+                return _review_recovery_reason(verdict_decision, verdict_notes, verdict, criteria)
+            return unresolved_findings_problem(verdict)
+
         # The recovery pass continues the first pass's retained tool rounds, so
         # its smaller round budget is spent on reads that have not happened yet.
         output = ""
@@ -3655,7 +3657,8 @@ def review_node(state: dict) -> dict:
                 # The same catalogue as planning and implementation, so the review
                 # reuses the cached tools+system prefix; submit_plan and explore refuse here.
                 session={"plan_sink": None, "explorer": None, "shared_context": True,
-                         "skill_declarer": skill_declarer(state, "review")},
+                         "skill_declarer": skill_declarer(state, "review"),
+                         "validate_final": review_format_problem},
             )
             updates.update(turn_updates)
             updates.pop("_write_baseline", None)
@@ -3669,19 +3672,13 @@ def review_node(state: dict) -> dict:
             turn_error = updates.pop("error", None)
             steps = updates.get("intermediate_steps") or []
             output = steps[-1].get("output", "") if steps else ""
-            payload = _extract_review_json(output)
+            payload = extract_json_object(output, "review_passed")
             decision, notes = review_decision(payload, criteria)
-            if prior_unmet and decision != "invalid":
-                now_satisfied = {e["criterion"] for e in payload["evidence"] if e["status"] == "satisfied"}
-                resolved = payload.get("resolved_findings", [])
-                valid_resolutions = isinstance(resolved, list) and all(
-                    isinstance(item, dict) and type(item.get("criterion")) is int
-                    and isinstance(item.get("explanation"), str) and item["explanation"].strip()
-                    for item in resolved
-                )
-                resolved_ids = {item["criterion"] for item in resolved} if valid_resolutions else set()
-                if (prior_unmet & now_satisfied) - resolved_ids:
-                    decision, notes = "invalid", "Invalid review result: earlier concrete findings need explicit resolution evidence."
+            # The verdict was already re-asked on this rule; one that still breaks it is invalid.
+            unresolved = unresolved_findings_problem(payload) if decision != "invalid" else ""
+            if unresolved:
+                decision = "invalid"
+                notes = "Invalid review result: " + unresolved
             if updates.get("turn_exhausted") and not turn_error and decision in {"pass", "repair"}:
                 # The forced no-tools final call still produced a complete,
                 # well-formed verdict. Reaching the round cap is not a reason
