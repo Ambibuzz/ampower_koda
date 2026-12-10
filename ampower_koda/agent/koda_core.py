@@ -1066,13 +1066,19 @@ MODEL_WINDOWS = {
 OPENAI_MODEL_PREFIXES = ("gpt-", "o1", "o3", "o4", "codex")
 
 
+def _is_openrouter_id(model_id: str) -> bool:
+    return "/" in (model_id or "")
+
+
 def _catalog_window(model_id: str) -> int:
-    """The context window OpenRouter's model list states for a direct provider's model, or 0."""
+    """The context window OpenRouter's model list states for the model, or 0."""
     from ampower_koda.agent.reasoning_catalog import model_limits
 
     identifier = (model_id or "").strip()
     lowered = identifier.lower()
-    if lowered.startswith("claude"):
+    if _is_openrouter_id(identifier):
+        provider = "OpenRouter"
+    elif lowered.startswith("claude"):
         provider = "Claude"
     elif lowered.startswith(OPENAI_MODEL_PREFIXES):
         provider = "OpenAI"

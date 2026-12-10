@@ -139,11 +139,11 @@ class TestOpenRouterList(CatalogTestCase):
         models = reasoning_catalog._fetch_openrouter_models()
         self.assertEqual(models["openai/gpt-5"], {
             "reasons": True, "supported_efforts": ["high", "medium", "low", "minimal"],
-            "tools": True, "created": 300, "context": 400000, "max_output": 128000,
+            "tools": True, "created": 300, "context": 400000, "provider_context": 0, "max_output": 128000,
             "price_tiers": [(0, (1.25, 0.125, 10.0, 1.25))]})
         self.assertEqual(models["openai/gpt-4o-mini"], {
-            "reasons": False, "tools": True, "created": 100, "context": 128000, "max_output": 16384,
-            "price_tiers": []})
+            "reasons": False, "tools": True, "created": 100, "context": 128000, "provider_context": 0,
+            "max_output": 16384, "price_tiers": []})
         self.assertEqual(models["z-ai/glm-5"]["supported_efforts"], [])
         self.assertEqual(models["z-ai/glm-5"]["max_output"], 0)
         self.assertNotIn(42, models)
