@@ -193,9 +193,16 @@ class PlanSink:
 def _explorer(state: dict, llm, provider: str, request_name: str):
     """``explore(question)``: the retrieval core as a sub-agent that returns findings only."""
     app_name = state.get("target_app_name", "")
-    # It only writes short compaction summaries: low effort, like the other helper calls.
-    utility_llm = graph._get_llm(provider=provider, model=state.get("ai_model", graph.DEFAULT_MODEL),
-                                 session_id=request_name, reasoning_effort="low")
+    built_utility_models = []
+
+    def utility_model():
+        # Built on the first explore call, since most turns never make one.
+        if not built_utility_models:
+            # It only writes short compaction summaries: low effort, like the other helper calls.
+            model = graph._get_llm(provider=provider, model=state.get("ai_model", graph.DEFAULT_MODEL),
+                                   session_id=request_name, reasoning_effort="low")
+            built_utility_models.append(model)
+        return built_utility_models[0]
 
     def explore(question: str) -> str:
         question = str(question or "").strip()
@@ -208,7 +215,7 @@ def _explorer(state: dict, llm, provider: str, request_name: str):
                 question=get_explore_prompt(question, request_name=request_name) + graph.CORE_TOOL_NOTE,
                 app_name=app_name, llm=llm, provider=provider, request_name=request_name,
                 system_prompt=get_explore_system_prompt(app_name or "target_app"),
-                retrieval_query=question, utility_llm=utility_llm, spent=spent, rerank=False,
+                retrieval_query=question, utility_llm=utility_model(), spent=spent, rerank=False,
             )
         except Exception:  # noqa: BLE001 - a helper failure is a tool result, not a failed request
             log_agent_error("Koda session: explore", frappe.get_traceback())

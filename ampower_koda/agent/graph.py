@@ -3679,6 +3679,7 @@ def review_node(state: dict) -> dict:
             # against the old revision, may run again.
             for key in ("seen_calls", "seen_results", "failed_calls", "failure_causes"):
                 history.setdefault(key, {}).clear()
+            # Earlier rechecks stay: removing them would rewrite the history and lose the prompt cache.
             _queue_followup(
                 history,
                 str(history.get("last_verdict") or state.get("review_notes") or ""),
