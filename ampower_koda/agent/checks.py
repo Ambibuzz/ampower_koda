@@ -18,7 +18,7 @@ import sys
 
 import frappe
 
-from ampower_koda.agent.tools import _resolve_path, validate_code
+from ampower_koda.agent.tools import LAYOUT_FIELDTYPES, _resolve_path, validate_code
 from ampower_koda.agent.frappe_rpc import call_options as _call_options
 from ampower_koda.agent.run_control import check_active
 from ampower_koda.agent.query_schema import query_fields
@@ -105,8 +105,8 @@ def _declared_fields(app_name: str, doctype: str) -> set[str]:
     """Column fields the app's own DocType JSON declares; they may await a test-site migration."""
     filename = re.sub(r"\W+", "_", doctype).lower() + ".json"
     ignored = {"node_modules", ".git", ".koda", "__pycache__", "dist", "build"}
-    no_columns = {"Section Break", "Column Break", "Tab Break", "HTML", "Button", "Heading", "Fold",
-                  "Table", "Table MultiSelect"}
+    # Child-table fields hold data, but in the child DocType's table, not as a column of this one.
+    no_columns = set(LAYOUT_FIELDTYPES) | {"Table", "Table MultiSelect"}
     root = frappe.get_app_path(app_name)
     for directory, dirs, files in os.walk(root):
         dirs[:] = [name for name in dirs if name not in ignored]

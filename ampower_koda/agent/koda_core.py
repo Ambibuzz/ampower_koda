@@ -78,6 +78,7 @@ from ampower_koda.agent.core.contracts.model import Completion
 from ampower_koda.agent.core.retrieval.excerpts import excerpt
 from ampower_koda.agent.core.retrieval.query import plain_query
 from ampower_koda.agent.core.tools.catalogue import CATALOGUE
+from ampower_koda.agent.core.tools.run import TOOL_RESULT_CHARS
 
 #: Frappe doctype the graph's request rows live in.
 DOCTYPE_NAME = "Agent Request"
@@ -598,22 +599,43 @@ class UnderstandingHost:
             return ToolOutcome(text=f"[error: {doctype} schema is not valid JSON — {error}]",
                                ok=False)
 
-        fields = schema.get("fields") or []
-        rows = [
-            " ".join(
+        all_fields = schema.get("fields") or []
+        fields = [
+            schema_field
+            for schema_field in all_fields
+            if schema_field.get("fieldtype") not in agent_tools.LAYOUT_FIELDTYPES
+        ]
+        # Frappe omits a flag that is 0 from the DocType JSON, so a missing key means 0.
+        flags = "  ".join(
+            f"{flag}: {schema.get(flag, 0)}"
+            for flag in ("is_submittable", "istable", "issingle")
+        )
+        header = [
+            f"doctype: {schema.get('name', doctype)}",
+            f"module: {schema.get('module', '?')}  {flags}",
+            f"fields: {len(fields)}",
+        ]
+        database_columns = schema.get("database_columns")
+        if database_columns is not None:
+            header.append(f"database columns: {len(database_columns)}")
+        # Stop below run_tool's generic cap: its cut would drop the closing
+        # "+N more fields" line and misreport how many fields were left out.
+        closing_line_reserve = len("\n… +99999 more fields (truncated)")
+        row_budget = TOOL_RESULT_CHARS - len("\n".join(header)) - closing_line_reserve
+        rows = []
+        rows_length = 0
+        for schema_field in fields[:DOCTYPE_FIELD_ROWS]:
+            row = " ".join(
                 f"{key}={schema_field[key]}"
                 for key in DOCTYPE_FIELD_KEYS
                 if schema_field.get(key) not in (None, "", 0)
             )
-            for schema_field in fields[:DOCTYPE_FIELD_ROWS]
-        ]
-        header = [
-            f"doctype: {schema.get('name', doctype)}",
-            f"module: {schema.get('module', '?')}"
-            f"  is_submittable: {schema.get('is_submittable', 0)}",
-            f"fields: {len(fields)}",
-        ]
-        dropped = max(0, len(fields) - DOCTYPE_FIELD_ROWS)
+            row_length_with_newline = len(row) + 1
+            if rows_length + row_length_with_newline > row_budget:
+                break
+            rows.append(row)
+            rows_length += row_length_with_newline
+        dropped = len(fields) - len(rows)
         if dropped:
             rows.append(f"… +{dropped} more fields (truncated)")
         return ToolOutcome(
