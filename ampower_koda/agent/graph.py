@@ -2715,18 +2715,23 @@ def _plan_coverage_gaps(plan: dict, user_message: str, *, llm, provider: str, bu
     except Exception:  # noqa: BLE001 - a second opinion must never block planning
         log_agent_error("Agent Graph: plan coverage check", frappe.get_traceback())
         return [], budget.get("total_tokens", total_tokens)
-    titles = {_plan_text(task.get("title")): task.get("id", "") for task in plan.get("tasks") or []}
+    tasks = plan.get("tasks") or []
+    task_ids = {str(task.get("id", "")).casefold(): task.get("id", "") for task in tasks}
+    titles = {_plan_text(task.get("title")): task.get("id", "") for task in tasks}
     gaps = []
     for clause in clauses:
         words, problem, task = (str(clause.get(key) or "").strip() for key in ("quote", "problem", "task"))
         quote = _plan_text(words)
         if clause.get("status") == "added":
-            if quote in titles:
-                gaps.append(f"{titles[quote]} \"{words}\" changes what the request does not ask to change: "
+            added_task_id = task_ids.get(task.casefold()) or titles.get(quote)
+            if added_task_id:
+                gaps.append(f"{added_task_id} \"{words}\" changes what the request does not ask to change: "
                             f"{problem} Drop the task and report the defect in risks, or state in assumptions "
                             "why the request needs it.")
             continue
-        if clause.get("status") == "covered" or len(quote) < 8 or quote not in request:
+        # A short single word ("add", "fix") is too common to be a clause; a short phrase is not.
+        trivial_quote = len(quote) < 8 and " " not in quote
+        if clause.get("status") == "covered" or trivial_quote or quote not in request:
             continue
         verb = {"narrowed": "narrows", "missing": "misses",
                 "contradicted": "contradicts"}.get(clause.get("status"), "does not cover")
