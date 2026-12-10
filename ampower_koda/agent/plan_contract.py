@@ -79,7 +79,7 @@ PLAN_JSON_SCHEMA = {
 }
 
 
-PLAN_PATCH_OPS = ("set_action", "add_file", "add_context_ref", "remove_context_ref")
+PLAN_PATCH_OPS = ("set_action", "add_file", "remove_file", "add_context_ref", "remove_context_ref")
 
 PLAN_PATCH_SCHEMA = {
     "title": "PlanPatch",
@@ -102,6 +102,7 @@ PLAN_PATCH_SCHEMA = {
                         "description": (
                             "set_action(task_id, value MODIFY|CREATE|DELETE). "
                             "add_file(task_id, path). "
+                            "remove_file(task_id, path). "
                             "add_context_ref(task_id, path, start, end, symbol, why). "
                             "remove_context_ref(task_id, path)."
                         ),
@@ -457,12 +458,49 @@ def _canonicalize_task_paths(tasks: list[dict], path_exists: Callable[[str], boo
     return changed
 
 
-def ground_plan_references(plan: dict, path_exists: Callable[[str], bool], *, app_name: str) -> dict:
+def _did_you_mean(path: str, suggest: Callable[[str], list[str]] | None) -> str:
+    suggestions = suggest(path) if suggest else []
+    if not suggestions:
+        return ""
+    return f" Did you mean: {', '.join(suggestions)}?"
+
+
+def _unresolved_path_issues(tasks: list[dict], path_exists: Callable[[str], bool],
+                            suggest: Callable[[str], list[str]] | None, accepted: frozenset[str]) -> list[str]:
+    """Context references, and files of MODIFY or DELETE tasks, that neither exist nor come
+    from an earlier dependency. ``tasks`` are in dependency order; ``accepted`` paths pass."""
+    issues = []
+    supplied_by_task: dict[str, set[str]] = {}
+    for task in tasks:
+        supplied = set().union(*(supplied_by_task.get(dependency.casefold(), set())
+                                 for dependency in task['depends_on']))
+        known = accepted | supplied
+        for ref in task['context_refs']:
+            if ref['path'] not in known and not path_exists(ref['path']):
+                issues.append(f"{task['id']}: context reference {ref['path']!r} does not exist."
+                              f"{_did_you_mean(ref['path'], suggest)} "
+                              "Use the exact verified path from the codebase findings.")
+        if task['action'] in ("MODIFY", "DELETE"):
+            for path in task['files']:
+                if path not in known and not path_exists(path):
+                    issues.append(f"{task['id']}: {task['action']} file {path!r} does not exist."
+                                  f"{_did_you_mean(path, suggest)} "
+                                  "Use the exact existing path, or make the task CREATE if the file is new.")
+        supplied_by_task[task['id'].casefold()] = set(task['files']) | supplied
+    return issues
+
+
+def ground_plan_references(plan: dict, path_exists: Callable[[str], bool], *, app_name: str,
+                           suggest: Callable[[str], list[str]] | None = None,
+                           accepted: frozenset[str] = frozenset()) -> dict:
     """Resolve a proven package-root mismatch before the plan is approved.
 
-    New destinations remain advisory. Existing context references must resolve,
-    or be supplied by an earlier dependency. A proven root correction on a peer
-    also applies to a new sibling under that same root, never to unrelated paths.
+    New destinations remain advisory. Existing context references, and the files
+    of a MODIFY or DELETE task, must resolve or be supplied by an earlier
+    dependency; ``suggest(path)`` names the nearest existing files for the error.
+    A proven root correction on a peer also applies to a new sibling under that
+    same root, never to unrelated paths. ``accepted`` paths (an amended plan's
+    approved ones) are neither rewritten nor checked again.
     """
     result = copy.deepcopy(plan)
     prefix = app_name.strip('/') + '/' if app_name else ''
@@ -490,7 +528,7 @@ def ground_plan_references(plan: dict, path_exists: Callable[[str], bool], *, ap
                 new_root = target.split('/')[0] + '/'
                 transforms.setdefault(prefix + new_root, set()).add(new_root)
     def resolve(path):
-        if path_exists(path):
+        if path in accepted or path_exists(path):
             return path
         if path in replacements:
             return replacements[path]
@@ -502,14 +540,7 @@ def ground_plan_references(plan: dict, path_exists: Callable[[str], bool], *, ap
         task['files'] = [resolve(p) for p in task['files']]
         for ref in task['context_refs']:
             ref['path'] = resolve(ref['path'])
-    issues, earlier = [], {}
-    for task in result['tasks']:
-        supplied = set().union(*(earlier.get(dep.casefold(), set()) for dep in task['depends_on']))
-        for ref in task['context_refs']:
-            if not path_exists(ref['path']) and ref['path'] not in supplied:
-                issues.append(f"{task['id']}: context reference {ref['path']!r} does not exist. "
-                              "Use the exact verified path from the codebase findings.")
-        earlier[task['id'].casefold()] = set(task['files']) | supplied
+    issues = _unresolved_path_issues(result['tasks'], path_exists, suggest, accepted)
     if issues:
         raise PlanValidationError(issues)
     # Root corrections may reveal duplicate paths/dependency conflicts.
@@ -655,6 +686,11 @@ def _apply_edit(plan: dict, edit: dict) -> None:
         files = _as_list(task, "files")
         if path not in files:
             files.append(path)
+    elif op == "remove_file":
+        files = _as_list(task, "files")
+        if path not in files:
+            raise _EditError(f"{path!r} not in files")
+        files.remove(path)
     elif op == "add_context_ref":
         _as_list(task, "context_refs").append({
             "path": path,

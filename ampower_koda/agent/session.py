@@ -131,7 +131,7 @@ class PlanSink:
             app_name = self.state.get("target_app_name")
             if app_name:
                 plan = ground_plan_references(plan, lambda path: graph._app_file_exists(app_name, path),
-                                              app_name=app_name)
+                                              app_name=app_name, suggest=graph._plan_path_candidates(app_name))
         except PlanValidationError as error:
             return "SUBMIT_FAILED: fix these and submit again:\n- " + "\n- ".join(error.issues)
         if self.coverage is not None and not self.checked:

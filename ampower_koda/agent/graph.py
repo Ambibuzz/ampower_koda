@@ -53,6 +53,7 @@ from ampower_koda.agent.plan_contract import (
     PlanValidationError,
     apply_plan_patch,
     complete_rename_file_scope,
+    ground_plan_references,
     nearest_paths,
     plan_to_markdown,
     repair_feedback,
@@ -2911,9 +2912,11 @@ def prepare_execution_node(state: dict) -> dict:
 
 #: The only edits an amendment may make: extend file/context scope, or turn MODIFY into CREATE.
 AMENDMENT_OPS = frozenset({"add_file", "add_context_ref", "set_action"})
-#: A validation repair may also withdraw a reference; the approved ones are checked afterwards.
-AMENDMENT_REPAIR_OPS = AMENDMENT_OPS | {"remove_context_ref"}
+#: A validation repair may also withdraw a file or reference; the approved ones are checked afterwards.
+AMENDMENT_REPAIR_OPS = AMENDMENT_OPS | {"remove_file", "remove_context_ref"}
 AMENDMENT_SCOPE_ONLY = "An amendment may only extend required file/context scope."
+AMENDMENT_PATH_HINT = ("A mistyped path this amendment added can be withdrawn with remove_file (a task's files) "
+                       "or remove_context_ref (its context references).")
 
 
 def _amendment_ops_only(parsed: dict, allowed=AMENDMENT_OPS) -> bool:
@@ -2931,6 +2934,11 @@ def _amendment_keeps_approved(tasks: list[dict], new_tasks: list[dict]) -> bool:
     return (len(tasks) == len(new_tasks) and all(
         kept(old) == kept(new) and set(old["files"]) <= set(new["files"]) and refs(old) <= refs(new)
         for old, new in zip(tasks, new_tasks)))
+
+
+def _task_paths(task: dict) -> list[str]:
+    """A task's files and context-ref paths."""
+    return [*task.get("files", []), *(ref.get("path", "") for ref in task.get("context_refs", []))]
 
 
 def _amend_plan_for_blocker(state: dict, completion: dict) -> tuple[dict | None, str]:
@@ -2975,8 +2983,7 @@ def _amend_plan_for_blocker(state: dict, completion: dict) -> tuple[dict | None,
         # with a space inside still surfaces through the approved-files list.
         mentioned = _re.findall(r"[\w./-]+/[\w.-]+\.[A-Za-z0-9]{1,6}", blocker)
         lookups = []
-        planned = [p for task in tasks for p in [*task.get("files", []),
-                                                  *(ref.get("path", "") for ref in task.get("context_refs", []))]]
+        planned = [path for task in tasks for path in _task_paths(task)]
         for path in dict.fromkeys([*mentioned, *planned]):
             path = path.strip().lstrip("/")
             if not path:
@@ -3024,9 +3031,17 @@ def _amend_plan_for_blocker(state: dict, completion: dict) -> tuple[dict | None,
                 "Planner returned no applicable edits" + (": " + "; ".join(result.rejected) if result.rejected else "") + ".")
         # An amended plan that fails validation is sent back with the exact
         # issues, the same way plan repair works, instead of being discarded.
+        # Paths the amendment adds are grounded like a planned plan's; the approved ones pass as they are.
+        approved_paths = frozenset(path for task in plan.get("tasks") or [] for path in _task_paths(task))
         for repair in range(PLAN_PATCH_ROUNDS + 1):
             try:
                 amended = validate_plan(result.plan)
+                try:
+                    amended = ground_plan_references(amended, lambda path: _app_file_exists(app_name, path),
+                                                     app_name=app_name, suggest=candidates_for,
+                                                     accepted=approved_paths)
+                except PlanValidationError as path_error:
+                    raise PlanValidationError([*path_error.issues, AMENDMENT_PATH_HINT]) from path_error
                 break
             except PlanValidationError as exc:
                 if repair >= PLAN_PATCH_ROUNDS:
