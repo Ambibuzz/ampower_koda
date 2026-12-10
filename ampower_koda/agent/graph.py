@@ -69,7 +69,7 @@ from ampower_koda.agent.prompts import get_review_prompt, get_system_prompt
 
 
 #: The model for a request that names none: the Agent Request form's own default.
-DEFAULT_MODEL = "gpt-6-luna"
+DEFAULT_MODEL = koda_core.PROVIDER_DEFAULT_MODELS["OpenAI"]
 
 # Runaway guards, not work units: a turn ends when the model reports, and the
 # request-wide call budget bounds the whole run.
@@ -611,7 +611,7 @@ def _side_agent_reasoning_effort(fieldname: str, default: str) -> str:
     return setting if setting in EFFORT_LEVELS else default
 
 
-def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: str = "",
+def _get_llm(provider: str = "OpenAI", model: str = "", session_id: str = "",
              reasoning_effort: str | None = None):
     """Build the chat model for the given provider and model.
 
@@ -620,15 +620,17 @@ def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: s
     that sticky routing. Other providers ignore it.
     """
     provider = (provider or "OpenAI").strip()
-    model = (model or DEFAULT_MODEL).strip()
+    model = (model or koda_core.PROVIDER_DEFAULT_MODELS.get(provider, DEFAULT_MODEL)).strip()
+    # Passed to each client, so no key is put in the process environment.
+    api_key = koda_core.provider_api_key(provider)
     if provider == "Gemini":
         from ampower_koda.agent.gemini_chat import GeminiChat
         # Google's retry setting counts attempts, including the initial call.
         # None, not left out: the adapter sends 0.7 for the models it does not know as Gemini 3.
-        return GeminiChat(model=model, temperature=None, timeout=MODEL_TIMEOUT_SECONDS,
-                          max_retries=MODEL_MAX_RETRIES + 1)
+        return GeminiChat(model=model, api_key=api_key, temperature=None,
+                          timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES + 1)
     if provider == "Claude":
-        return _claude_llm(model, reasoning_effort)
+        return _claude_llm(model, api_key, reasoning_effort)
     catalog_entry = reasoning_catalog.model_reasoning(provider, model)
     # A model no source lists gets no reasoning field: under require_parameters a model no
     # endpoint can reason with fails the call instead of ignoring the field.
@@ -667,7 +669,7 @@ def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: s
             temperature=None,
             timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES,
             base_url=OPENROUTER_BASE_URL,
-            api_key=os.environ.get("OPENROUTER_API_KEY") or "",
+            api_key=api_key,
             extra_body=extra_body,
         )
     if provider not in ("OpenAI", "Gemini", "Claude", "OpenRouter"):
@@ -700,7 +702,7 @@ def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: s
         direct_options["extra_body"] = extra_body
     # No temperature: reasoning models reject anything but their default.
     _, max_output_tokens = reasoning_catalog.model_limits("OpenAI", model)
-    return _OpenAIChat(model=model, use_responses_api=True,
+    return _OpenAIChat(model=model, api_key=api_key, use_responses_api=True,
                        timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES,
                        max_output_limit=max_output_tokens, **direct_options)
 
@@ -726,7 +728,7 @@ CLAUDE_ADAPTIVE_THINKING = {"type": "adaptive", "block_binding": {"prefix_mismat
 CLAUDE_EFFORT_MODEL = _re.compile(r"claude-[a-z]+-(?:4-[6-9]|[5-9])")
 
 
-def _claude_llm(model: str, reasoning_effort: str | None = None):
+def _claude_llm(model: str, api_key: str, reasoning_effort: str | None = None):
     """The Claude chat model, configured from OpenRouter's entry for it.
 
     A model OpenRouter lists with effort levels (Opus and Sonnet 4.6 onward) takes adaptive
@@ -750,7 +752,7 @@ def _claude_llm(model: str, reasoning_effort: str | None = None):
     default_cap = MODEL_ROUND_OUTPUT_TOKENS
     if max_output_tokens:
         default_cap = min(default_cap, max_output_tokens)
-    return _ClaudeChat(model=model, max_tokens=default_cap, streaming=True,
+    return _ClaudeChat(model=model, api_key=api_key, max_tokens=default_cap, streaming=True,
                        timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES,
                        max_output_limit=max_output_tokens, **options)
 

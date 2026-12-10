@@ -343,18 +343,10 @@ def _get_doc_config(request_name: str) -> dict:
 
     provider = (doc.ai_provider or settings.default_ai_provider or "OpenAI").strip()
 
-    provider_config = {
-        "OpenAI": ("openai_api_key", "OPENAI_API_KEY", "OpenAI API key"),
-        "Gemini": ("google_api_key", "GOOGLE_API_KEY", "Google API key"),
-        "Claude": ("anthropic_api_key", "ANTHROPIC_API_KEY", "Anthropic API key"),
-        "OpenRouter": ("openrouter_api_key", "OPENROUTER_API_KEY", "OpenRouter API key"),
-    }
-    cfg = provider_config.get(provider, provider_config["OpenAI"])
-    field_name, env_var, label = cfg
-    api_key = settings.get_password(field_name) or ""
-    if not api_key.strip():
+    api_key = koda_core.provider_api_key(provider)
+    if not api_key:
+        label = koda_core.provider_key_source(provider).label
         frappe.throw(f"{label} not set in Agent Settings")
-    os.environ[env_var] = api_key.strip()
 
     _apply_langsmith(settings)
 
@@ -365,7 +357,7 @@ def _get_doc_config(request_name: str) -> dict:
         # retried or replayed without passing back through start_agent.
         "target_app_name": validate_target_app(doc.target_app_name),
         "ai_provider": provider,
-        "ai_model": (doc.ai_model or settings.default_ai_model or "gpt-6-luna").strip(),
+        "ai_model": (doc.ai_model or koda_core.default_model_for(provider, settings)).strip(),
         "github_repo_url": (doc.github_repo_url or "").strip(),
         "github_token": (doc.get_password("github_token") or "").strip(),
         "base_branch": (doc.base_branch or "main").strip(),

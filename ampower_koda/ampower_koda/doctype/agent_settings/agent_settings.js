@@ -26,13 +26,6 @@ var PROVIDER_MODELS = {
     ]
 };
 
-var DEFAULT_MODELS = {
-    'OpenAI': 'gpt-6-luna',
-    'Gemini': 'gemini-3.8-flash',
-    'Claude': 'claude-sonnet-5-5',
-    'OpenRouter': 'deepseek/deepseek-v4-flash-0731'
-};
-
 frappe.ui.form.on('Agent Settings', {
     refresh: function(frm) {
         set_model_options_for_provider(frm, false);
@@ -43,13 +36,26 @@ frappe.ui.form.on('Agent Settings', {
         // model belonging to the old one is genuinely no longer valid.
         var provider = frm.doc.default_ai_provider || 'OpenAI';
         set_model_options_for_provider(frm, true);
-        frm.set_value('default_ai_model', DEFAULT_MODELS[provider] || DEFAULT_MODELS['OpenAI']);
+        // Empty until onload's get_model_defaults returns; the server fills a blank model on save.
+        var default_model = provider_default_model(frm, provider);
+        if (default_model) {
+            frm.set_value('default_ai_model', default_model);
+        }
     },
 
     onload: function(frm) {
+        frappe.call({ method: 'ampower_koda.agent.api.get_model_defaults', callback: function(r) {
+            frm._provider_defaults = (r.message || {}).provider_defaults || {};
+        } });
         set_model_options_for_provider(frm, false);
     }
 });
+
+// The per-provider defaults come from the server (koda_core.PROVIDER_DEFAULT_MODELS).
+function provider_default_model(frm, provider) {
+    var provider_defaults = frm._provider_defaults || {};
+    return provider_defaults[provider] || provider_defaults['OpenAI'] || '';
+}
 
 
 function set_model_options_for_provider(frm, reset) {
@@ -111,6 +117,6 @@ function apply_model_options(frm, provider, entries, reset) {
     }
 
     if (reset && model_ids.indexOf(current) === -1) {
-        frm.set_value('default_ai_model', DEFAULT_MODELS[provider] || model_ids[0]);
+        frm.set_value('default_ai_model', provider_default_model(frm, provider) || model_ids[0]);
     }
 }

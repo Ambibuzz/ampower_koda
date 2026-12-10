@@ -153,7 +153,7 @@
             "fieldname": "openrouter_api_key",
             "fieldtype": "Password",
             "label": "OpenRouter API Key",
-            "description": "API key from openrouter.ai. Models are namespaced, e.g. deepseek/deepseek-v4-flash-0731.",
+            "description": "API key from openrouter.ai. Required when OpenRouter is the provider (models are namespaced, e.g. deepseek/deepseek-v4-flash-0731). With any provider, this key also turns on reranking of code search results, billed to OpenRouter; without it Koda ranks locally.",
             "mandatory_depends_on": "eval:doc.default_ai_provider === 'OpenRouter'"
         },
         {

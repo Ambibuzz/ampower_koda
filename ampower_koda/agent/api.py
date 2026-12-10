@@ -26,9 +26,6 @@ from ampower_koda.agent.executor import (
     restore_execution_state,
     validate_target_app,
 )
-from ampower_koda.ampower_koda.doctype.agent_settings.agent_settings import (
-    PROVIDER_KEY_FIELDS,
-)
 from ampower_koda.agent.git_ops import (
     branch_exists,
     checkout_base,
@@ -42,6 +39,7 @@ from ampower_koda.agent.git_ops import (
 )
 from ampower_koda.agent.graph import _app_file_exists
 from ampower_koda.agent import tools as agent_tools
+from ampower_koda.agent import koda_core
 from ampower_koda.agent import reasoning_catalog
 from ampower_koda.agent.run_control import enqueue_job, stop_job
 
@@ -125,15 +123,15 @@ def _validate_provider_key(doc):
         frappe.throw(_("AI Coding Agent is disabled in Agent Settings."))
 
     provider = (doc.ai_provider or settings.default_ai_provider or "OpenAI").strip()
-    if provider not in PROVIDER_KEY_FIELDS:
+    if provider not in koda_core.PROVIDER_KEY_SOURCES:
         frappe.throw(
             _("Unknown AI provider {0}. Known providers: {1}.").format(
-                provider, ", ".join(PROVIDER_KEY_FIELDS)
+                provider, ", ".join(koda_core.PROVIDER_KEY_SOURCES)
             )
         )
 
-    field, label = PROVIDER_KEY_FIELDS[provider]
-    if not getattr(settings, field, None):
+    if not koda_core.provider_api_key(provider):
+        label = koda_core.PROVIDER_KEY_SOURCES[provider].label
         frappe.throw(_("{0} is not set in Agent Settings.").format(label))
 
     validate_target_app(doc.target_app_name)
@@ -838,15 +836,20 @@ def get_model_defaults():
 
     The form's suggestion list is a static catalogue; without this a model saved
     in Settings is never offered on a request, and a request's own default comes
-    from that catalogue instead of from Settings. No secrets are returned.
+    from that catalogue instead of from Settings. ``provider_defaults`` is each provider's own
+    default model, so neither form keeps a copy. No secrets are returned.
     """
     settings = frappe.get_single("Agent Settings")
     provider = (settings.default_ai_provider or "OpenAI").strip()
     model = (settings.default_ai_model or "").strip()
-    # A request cannot be saved with an older model, so the form's own default stands in.
+    # A request cannot be saved with an older model, so the provider's own default stands in.
     if model and reasoning_catalog.is_older_model(provider, model):
         model = ""
-    return {"provider": provider, "model": model}
+    return {
+        "provider": provider,
+        "model": model,
+        "provider_defaults": dict(koda_core.PROVIDER_DEFAULT_MODELS),
+    }
 
 
 # Tool-calling text families on /v1/models; everything else there (embeddings, audio, images,
@@ -940,10 +943,11 @@ def _openai_live_models(refresh) -> dict:
         cached = frappe.cache().get_value(cache_key)
         if cached:
             return {"models": cached}
-    settings = frappe.get_single("Agent Settings")
-    api_key = settings.get_password("openai_api_key", raise_exception=False) or os.environ.get("OPENAI_API_KEY")
+    api_key = koda_core.provider_api_key("OpenAI")
     if not api_key:
         return {"models": [], "error": "No OpenAI API key in Agent Settings."}
+    # Only the endpoint comes from the environment: the openai SDK sends a run's calls to
+    # OPENAI_BASE_URL too, so the list matches what a run can call.
     base_url = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
     try:
         import requests

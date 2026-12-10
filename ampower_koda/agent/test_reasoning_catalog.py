@@ -263,7 +263,7 @@ class TestOpenRouterReasoningField(unittest.TestCase):
     def reasoning_field(self, model, catalog_entry):
         with mock.patch.object(graph.reasoning_catalog, "model_reasoning", return_value=catalog_entry), \
                 mock.patch.object(graph, "_configured_reasoning_effort", return_value="high"), \
-                mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+                mock.patch.object(graph.koda_core, "provider_api_key", return_value="test-key"):
             llm = graph._get_llm(provider="OpenRouter", model=model)
         return llm.extra_body.get("reasoning")
 
@@ -289,7 +289,7 @@ class TestDirectModels(CatalogTestCase):
         super().setUp()
         self.fetch_returns(FakeResponse(json_body={"data": OPENROUTER_ROWS}))
         reasoning_catalog.refresh_openrouter_models()
-        keys = mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "OPENAI_API_KEY": "test-key"})
+        keys = mock.patch.object(graph.koda_core, "provider_api_key", return_value="test-key")
         keys.start()
         self.addCleanup(keys.stop)
         effort = mock.patch.object(graph, "_configured_reasoning_effort", return_value="xhigh")

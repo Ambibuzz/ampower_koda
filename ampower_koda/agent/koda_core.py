@@ -648,6 +648,82 @@ class UnderstandingHost:
 _SESSIONS_LOCK = threading.Lock()
 
 
+# Providers: default models and API keys
+
+#: The model a request for each provider runs when neither it nor Agent Settings names one.
+#: An unknown provider runs as OpenAI.
+PROVIDER_DEFAULT_MODELS = {
+    "OpenAI": "gpt-6-luna",
+    "Gemini": "gemini-3.8-flash",
+    "Claude": "claude-sonnet-5-5",
+    "OpenRouter": "deepseek/deepseek-v4-flash-0731",
+}
+
+
+def default_model_for(provider: str, settings) -> str:
+    """The model a request for ``provider`` runs when it names none.
+
+    Agent Settings' model when Settings defaults to that provider, else the provider's own default.
+    """
+    settings_provider = settings.default_ai_provider or "OpenAI"
+    if provider == settings_provider and settings.default_ai_model:
+        return settings.default_ai_model
+    return PROVIDER_DEFAULT_MODELS.get(provider, PROVIDER_DEFAULT_MODELS["OpenAI"])
+
+
+@dataclass(frozen=True)
+class ProviderKeySource:
+    """A provider's Agent Settings password field, its label, and the standard environment
+    variable a script outside a site reads instead."""
+
+    field_name: str
+    label: str
+    environment_variable: str
+
+
+#: An unknown provider runs as OpenAI.
+PROVIDER_KEY_SOURCES = {
+    "OpenAI": ProviderKeySource("openai_api_key", "OpenAI API Key", "OPENAI_API_KEY"),
+    "Gemini": ProviderKeySource("google_api_key", "Google API Key", "GOOGLE_API_KEY"),
+    "Claude": ProviderKeySource("anthropic_api_key", "Anthropic API Key", "ANTHROPIC_API_KEY"),
+    "OpenRouter": ProviderKeySource("openrouter_api_key", "OpenRouter API Key", "OPENROUTER_API_KEY"),
+}
+
+
+def provider_key_source(provider: str) -> ProviderKeySource:
+    return PROVIDER_KEY_SOURCES.get(provider, PROVIDER_KEY_SOURCES["OpenAI"])
+
+
+def _site_name() -> str:
+    return str(getattr(getattr(frappe, "local", None), "site", "") or "")
+
+
+def provider_api_key(provider: str, settings=None) -> str:
+    """The provider's API key from Agent Settings, or empty when none is set.
+
+    Pass ``settings`` only for the Agent Settings document being saved: its unsaved key is the
+    one checked. Frappe's ``get_password`` returns a newly typed key and decrypts a saved one.
+    """
+    key_source = provider_key_source(provider)
+    if settings is not None and not settings.get(key_source.field_name):
+        # A key just cleared on the form is still stored until this save removes it.
+        return ""
+    try:
+        if settings is None:
+            settings = frappe.get_single("Agent Settings")
+        api_key = settings.get_password(key_source.field_name, raise_exception=False) or ""
+    except Exception:
+        if _site_name():
+            # A stored key that cannot be decrypted would otherwise read as "not set".
+            log_agent_error(f"Koda: {key_source.label} could not be read")
+            api_key = ""
+        else:
+            # Outside a Frappe site, the standard environment key supports
+            # scripts. A site never borrows another site's process-global key.
+            api_key = os.environ.get(key_source.environment_variable, "")
+    return api_key.strip()
+
+
 # Shared retrieval for a task the user is writing by hand
 
 
@@ -662,17 +738,10 @@ def _reranker_for(session: Session, model: str) -> OpenRouterReranker | None:
     config = session.context.config.rerank
     if not config.enabled:
         return None
-    site = str(getattr(getattr(frappe, "local", None), "site", "") or "")
-    try:
-        settings = frappe.get_single("Agent Settings")
-        api_key = settings.get_password("openrouter_api_key") or ""
-    except Exception:
-        # Outside a Frappe site, the standard environment key supports
-        # scripts. A site never borrows another site's process-global key.
-        api_key = "" if site else os.environ.get("OPENROUTER_API_KEY", "")
-    if not api_key.strip():
+    api_key = provider_api_key("OpenRouter")
+    if not api_key:
         return None
-    return _rerank_client(site, api_key.strip(), model, config.timeout_seconds)
+    return _rerank_client(_site_name(), api_key, model, config.timeout_seconds)
 
 
 def _with_reranker(session: Session) -> Session:
