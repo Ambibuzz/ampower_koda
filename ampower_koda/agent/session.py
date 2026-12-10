@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+from collections import Counter
 from pathlib import Path
 
 import frappe
@@ -394,17 +396,28 @@ def _findings_first(baseline: dict, notes: str) -> dict:
     """The baseline with the files the findings name first, so the evidence budget goes to them.
 
     Files named on a P0/P1 line or a failed check come before files named only as evidence for
-    criteria that passed.
+    criteria that passed. A bare file name counts only when no other baseline file shares it.
     """
-    def names(path, text):
-        return bool(path) and (path in text or path.rsplit("/", 1)[-1] in text)
+    basename_counts = Counter(path.rsplit("/", 1)[-1] for path in baseline if path)
+
+    def is_named_in(path, text):
+        if not path:
+            return False
+        if path in text:
+            return True
+        basename = path.rsplit("/", 1)[-1]
+        if basename_counts[basename] != 1:
+            return False
+        # Not the tail of a longer path or name: "tests/api.py" must not name "api.py".
+        standalone_basename = re.compile(r"(?<![\w./-])" + re.escape(basename) + r"\b")
+        return bool(standalone_basename.search(text))
 
     severe = _severe_text(notes)
     if severe is None:
         severe = "\n".join(line for line in notes.splitlines() if "P0" in line or "P1" in line)
     severe += "\n" + _check_failures(notes)
-    ranked = ([path for path in baseline if names(path, severe)]
-              + [path for path in baseline if names(path, notes) and not names(path, severe)])
+    ranked = ([path for path in baseline if is_named_in(path, severe)]
+              + [path for path in baseline if is_named_in(path, notes) and not is_named_in(path, severe)])
     return {**{path: baseline[path] for path in ranked},
             **{path: content for path, content in baseline.items() if path not in ranked}}
 

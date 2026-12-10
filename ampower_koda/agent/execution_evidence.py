@@ -2,7 +2,7 @@
 import difflib
 import json
 import re
-from .execution_contract import revision
+from .execution_contract import file_lines, revision
 
 
 def source_context(paths, read_current, before=None, limit=12000):
@@ -17,11 +17,11 @@ def source_context(paths, read_current, before=None, limit=12000):
         if current is None:
             body = "[File missing]"
         else:
-            lines = current.splitlines()
+            lines = file_lines(current)
             original = (before or {}).get(path)
             selected = set()
             if original is not None and original != current:
-                for tag, _, _, start, end in difflib.SequenceMatcher(None, original.splitlines(), lines, autojunk=False).get_opcodes():
+                for tag, _, _, start, end in difflib.SequenceMatcher(None, file_lines(original), lines, autojunk=False).get_opcodes():
                     if tag != "equal":
                         selected.update(range(max(0, start - 4), min(len(lines), max(end, start + 1) + 4)))
             else:
@@ -63,7 +63,7 @@ class SourceMemory:
             return
         try:
             current = self.read_current(path)
-            lines = (current or "").splitlines()
+            lines = file_lines(current or "")
             header = result.splitlines()[0]
             full = re.fullmatch(re.escape(f"[{path}]") + r" (\d+) lines(?: total)?", header)
             part = re.fullmatch(re.escape(f"[{path}]") + r" lines (\d+)-(\d+) of (\d+)", header)
