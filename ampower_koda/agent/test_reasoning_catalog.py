@@ -5,7 +5,6 @@ Run with: bench --site <site> run-tests --module ampower_koda.agent.test_reasoni
 """
 
 import inspect
-import os
 import signal
 import time
 import unittest
@@ -72,6 +71,7 @@ OPENROUTER_ROWS = [
     {"id": "anthropic/claude-haiku-4.5", "created": 80, "supported_parameters": ["reasoning", "tools"],
      "context_length": 200000, "top_provider": {"max_completion_tokens": 64000}, "reasoning": {}},
     {"id": "google/gemini-2.5-pro", "created": 70, "supported_parameters": ["reasoning"],
+     "context_length": 1048576, "top_provider": {"max_completion_tokens": 65536},
      "pricing": {"prompt": "0.00000125", "completion": "0.00001", "input_cache_read": "0.000000125",
                  "overrides": [{"min_prompt_tokens": 200000, "prompt": "0.0000025", "completion": "0.000015",
                                 "input_cache_read": "0.00000025"}]}},
@@ -307,6 +307,11 @@ class TestDirectModels(CatalogTestCase):
         self.assertEqual(reasoning_catalog.model_limits("Claude", "claude-unknown-9"), (0, 0))
         self.assertEqual(reasoning_catalog.model_limits("OpenAI", "gpt-5-2025-08-07"), (400000, 128000))
 
+    def test_gemini_ids_match_their_openrouter_entry(self):
+        for model in ("gemini-2.5-pro", "gemini-2.5-pro-001"):
+            self.assertEqual(reasoning_catalog.model_limits("Gemini", model), (1048576, 65536))
+        self.assertEqual(reasoning_catalog.model_limits("Gemini", "gemini-unknown-9"), (0, 0))
+
     def test_claude_with_effort_levels_thinks_adaptively(self):
         payload = self.payload("Claude", "claude-opus-5-5")
         self.assertEqual(payload["thinking"], graph.CLAUDE_ADAPTIVE_THINKING)
@@ -518,22 +523,90 @@ class TestCostEstimate(CatalogTestCase):
             self.assertEqual(self.cost("gpt-5.2-codex"), 0.0)
 
 
-class TestGeminiCap(unittest.TestCase):
-    def test_per_call_cap_is_sent_under_googles_name(self):
-        with mock.patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}):
-            llm = graph._get_llm(provider="Gemini", model="gemini-2.5-pro")
+class TestGeminiCap(CatalogTestCase):
+    def setUp(self):
+        super().setUp()
+        self.fetch_returns(FakeResponse(json_body={"data": OPENROUTER_ROWS}))
+        reasoning_catalog.refresh_openrouter_models()
+        keys = mock.patch.object(graph.koda_core, "provider_api_key", return_value="test-key")
+        self.provider_api_key = keys.start()
+        self.addCleanup(keys.stop)
+        effort = mock.patch.object(graph, "_configured_reasoning_effort", return_value="xhigh")
+        effort.start()
+        self.addCleanup(effort.stop)
+
+    def sent_cap(self, llm, max_tokens):
         with mock.patch.object(type(llm), "_prepare_request", side_effect=InterruptedError) as prepare:
             with self.assertRaises(InterruptedError):
-                graph._invoke_limited(llm, [("human", "hi")], 1234)
-        self.assertEqual(prepare.call_args.kwargs["max_output_tokens"], 1234)
+                graph._invoke_limited(llm, [("human", "hi")], max_tokens)
         self.assertNotIn("max_tokens", prepare.call_args.kwargs)
+        return prepare.call_args.kwargs["max_output_tokens"]
+
+    def test_per_call_cap_is_sent_under_googles_name(self):
+        llm = graph._get_llm(provider="Gemini", model="gemini-2.5-pro")
+        self.assertEqual(self.sent_cap(llm, 1234), 1234)
 
     def test_no_temperature_is_sent(self):
         for model in ("gemini-2.5-pro", "gemini-3.8-flash", "gemini-4-carbon"):
-            with mock.patch.dict(os.environ, {"GOOGLE_API_KEY": "test-key"}):
-                llm = graph._get_llm(provider="Gemini", model=model)
+            llm = graph._get_llm(provider="Gemini", model=model)
             request = llm._prepare_request([HumanMessage(content="hi")])
             self.assertIsNone(request["config"].temperature)
+
+    def test_gemini_3_and_later_get_the_effort_as_a_thinking_level(self):
+        self.assertEqual(graph._get_llm(provider="Gemini", model="gemini-3.8-flash").reasoning_effort, "high")
+        helper = graph._get_llm(provider="Gemini", model="gemini-3.8-flash", reasoning_effort="low")
+        self.assertEqual(helper.reasoning_effort, "low")
+        request = helper._prepare_request([HumanMessage(content="hi")])
+        self.assertEqual(str(request["config"].thinking_config.thinking_level.value).lower(), "low")
+        self.assertIsNone(graph._get_llm(provider="Gemini", model="gemini-2.5-pro").reasoning_effort)
+
+    def test_empty_key_falls_back_to_the_environment(self):
+        self.provider_api_key.return_value = ""
+        with mock.patch.dict("os.environ", {"GOOGLE_API_KEY": "env-key"}):
+            llm = graph._get_llm(provider="Gemini", model="gemini-3.8-flash")
+        self.assertEqual(llm.google_api_key.get_secret_value(), "env-key")
+
+    def test_rejected_cap_is_sent_again_at_googles_stated_limit(self):
+        from google.genai.errors import ClientError
+        from langchain_google_genai import chat_models
+
+        google_error = ClientError(400, {"error": {
+            "code": 400, "status": "INVALID_ARGUMENT",
+            "message": "Unable to submit request because it has a maxOutputTokens value of 100000 but the "
+                       "supported range is from 1 (inclusive) to 65537 (exclusive)."}})
+        try:
+            chat_models._handle_client_error(google_error, {"model": "gemini-3.8-flash"})
+        except chat_models.ChatGoogleGenerativeAIError as error:
+            rejection = error
+        reply = graph.AIMessage(content="done")
+        call = mock.Mock(side_effect=[rejection, reply])
+        outcome = graph.recovery.invoke_growing(call, graph.recovery.OutputCap(100000, 200000))
+        self.assertIs(outcome.reply, reply)
+        self.assertEqual(call.call_args_list, [mock.call(100000), mock.call(65536)])
+
+    def test_thought_signatures_and_parallel_calls_survive_the_replay(self):
+        from ampower_koda.agent.core.contracts.transcript import Block, Transcript
+
+        signatures = {"call-1": "cmVhbC1zaWduYXR1cmU="}
+        reply = AIMessage(content="", additional_kwargs={graph.koda_core.GEMINI_SIGNATURES_KWARG: signatures})
+        context_json = graph.koda_core._provider_context_json(reply)
+        transcript = Transcript(blocks=(
+            Block(role="user", text="read both"),
+            Block(role="assistant", kind="tool_use", tool="read_file", call_id="call-1",
+                  arguments_json='{"path": "a.py"}', provider_context_json=context_json,
+                  parallel_call_ids=("call-1", "call-2")),
+            Block(role="user", kind="tool_result", tool="read_file", call_id="call-1", text="a"),
+            Block(role="assistant", kind="tool_use", tool="read_file", call_id="call-2",
+                  arguments_json='{"path": "b.py"}'),
+            Block(role="user", kind="tool_result", tool="read_file", call_id="call-2", text="b"),
+        ))
+        messages = graph.koda_core._replay(transcript, provider="Gemini")
+        replayed_call = messages[1]
+        self.assertEqual([call["id"] for call in replayed_call.tool_calls], ["call-1", "call-2"])
+        self.assertEqual(replayed_call.additional_kwargs[graph.koda_core.GEMINI_SIGNATURES_KWARG], signatures)
+        request = graph._get_llm(provider="Gemini", model="gemini-3.8-flash")._prepare_request(messages)
+        call_parts = [part for part in request["contents"][1].parts if part.function_call]
+        self.assertEqual(call_parts[0].thought_signature, b"real-signature")
 
 
 class TestModelPickers(unittest.TestCase):

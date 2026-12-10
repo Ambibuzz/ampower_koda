@@ -608,10 +608,16 @@ def _get_llm(provider: str = "OpenAI", model: str = "", session_id: str = "",
     api_key = koda_core.provider_api_key(provider)
     if provider == "Gemini":
         from ampower_koda.agent.gemini_chat import GeminiChat
+        gemini_options = {}
+        # Only Gemini 3 and later take a thinking level; the adapter's levels stop at high.
+        if not reasoning_catalog.is_older_model("Gemini", model):
+            gemini_options["reasoning_effort"] = _effort_for({}, reasoning_effort)
         # Google's retry setting counts attempts, including the initial call.
         # None, not left out: the adapter sends 0.7 for the models it does not know as Gemini 3.
-        return GeminiChat(model=model, api_key=api_key, temperature=None,
-                          timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES + 1)
+        # An empty key, not None, would stop the adapter falling back to GOOGLE_API_KEY.
+        return GeminiChat(model=model, api_key=api_key or None, temperature=None,
+                          timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES + 1,
+                          **gemini_options)
     if provider == "Claude":
         return _claude_llm(model, api_key, reasoning_effort)
     catalog_entry = reasoning_catalog.model_reasoning(provider, model)

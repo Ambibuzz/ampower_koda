@@ -322,6 +322,8 @@ class LangChainChatModel:
 
 #: Reasoning that OpenRouter and OpenAI return beside the message, replayed unchanged.
 REASONING_KWARGS = ("reasoning_details", "reasoning")
+#: Gemini's signed reasoning per tool call id. Without it the adapter replays a dummy signature.
+GEMINI_SIGNATURES_KWARG = "__gemini_function_call_thought_signatures__"
 #: Claude returns its reasoning as content blocks of these types, signed; they go back unchanged.
 THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")
 THINKING_BLOCK_KEYS = ("type", "thinking", "signature", "data")
@@ -332,7 +334,7 @@ THINKING_BLOCKS_KEY = "thinking_blocks"
 def _provider_context_json(reply) -> str:
     """The reply's provider reasoning as JSON, for the round's replay; "" when it has none."""
     extra = getattr(reply, "additional_kwargs", None) or {}
-    context = {key: extra[key] for key in REASONING_KWARGS if key in extra}
+    context = {key: extra[key] for key in (*REASONING_KWARGS, GEMINI_SIGNATURES_KWARG) if key in extra}
     thinking_blocks = _thinking_blocks(reply)
     if thinking_blocks:
         context[THINKING_BLOCKS_KEY] = thinking_blocks
@@ -1082,6 +1084,8 @@ def _catalog_window(model_id: str) -> int:
         provider = "OpenRouter"
     elif lowered.startswith("claude"):
         provider = "Claude"
+    elif lowered.startswith("gemini"):
+        provider = "Gemini"
     elif lowered.startswith(OPENAI_MODEL_PREFIXES):
         provider = "OpenAI"
     else:

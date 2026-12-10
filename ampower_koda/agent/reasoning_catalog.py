@@ -78,8 +78,9 @@ def model_reasoning(provider: str, model: str) -> dict | None:
 def model_limits(provider: str, model: str) -> tuple[int, int]:
     """``(context_window, max_output_tokens)`` of a model; 0 for whatever is not known.
 
-    OpenRouter carries the same OpenAI and Anthropic models under ``openai/`` and ``anthropic/``,
-    with the limits their makers publish. A model reached through OpenRouter gets the smaller of
+    OpenRouter carries the same OpenAI, Anthropic and Gemini models under ``openai/``,
+    ``anthropic/`` and ``google/``, with the limits their makers publish. A model reached through OpenRouter gets the smaller of
+    its own window and its top provider's, as that provider may serve less than the model takes.
     """
     name = model.strip().lower()
     entry = None
@@ -89,6 +90,8 @@ def model_limits(provider: str, model: str) -> tuple[int, int]:
         entry = _openrouter_entry(claude_openrouter_id(name))
     elif provider == "OpenAI":
         entry = _openai_on_openrouter(name)
+    elif provider == "Gemini":
+        entry = _gemini_on_openrouter(name)
     if entry is None:
         return 0, 0
     if provider == "OpenRouter":
