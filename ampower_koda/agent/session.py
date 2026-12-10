@@ -583,10 +583,11 @@ def implement_node(state: dict) -> dict:
     elif state.get("review_notes"):
         graph._queue_followup(history, json.dumps(state.get("task_completion") or {}, ensure_ascii=False),
                               _repair_directive(state, history), kind="repair")
+    resumed_changes = None
     if state.get("resuming"):
         # The interrupted pass may have written more than its saved conversation shows.
-        _, applied = graph.change_evidence(graph._without_redacted(state, baseline),
-                                           lambda p: graph._read_current(state, p), limit=12000)
+        resumed_changes, applied = graph.change_evidence(graph._without_redacted(state, baseline),
+                                                         lambda p: graph._read_current(state, p), limit=12000)
         graph._queue_directive(history, "## RESUMED AFTER AN INTERRUPTION\nThese changes are on disk now; "
                                         "continue from them:\n" + (applied or "(no changes yet)"))
 
@@ -614,7 +615,14 @@ def implement_node(state: dict) -> dict:
             work.unlink(missing_ok=True)
         else:
             work.write_bytes(prior)
+        # A resumed run may have written files before this stop; the checkpointed edits_made predates them.
+        # A stopped turn made no call, so the resume's comparison above is still current.
+        edits_made = resumed_changes
+        if edits_made is None:
+            edits_made, _ = graph.change_evidence(graph._without_redacted(state, baseline),
+                                                  lambda path: graph._read_current(state, path))
         return {"review_stopped": updates["review_stopped"],
+                "edits_made": edits_made,
                 "stage_log": graph._log_stage({**state, "stage_log": logs}, "Implementing", "stopped",
                                               updates["review_stopped"][:200])}
     save(request_name, history, kind)
