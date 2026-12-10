@@ -3,6 +3,7 @@ import difflib
 import json
 import re
 from .execution_contract import file_lines, revision
+from .tools import _parse_ranges
 
 
 def source_context(paths, read_current, before=None, limit=12000):
@@ -49,8 +50,8 @@ def source_context(paths, read_current, before=None, limit=12000):
 class SourceMemory:
     """Keep bounded successful source reads after tool rounds are compacted.
 
-    Entries are revision checked before reuse and invalidated on every attempted
-    write, including failed writes that might have partially changed a file.
+    Entries are revision checked before reuse, and a path's entries are invalidated
+    when a write call changes that file on disk, even a write that reported failure.
     """
     def __init__(self, read_current, limit=12000):
         self.read_current = read_current
@@ -66,11 +67,13 @@ class SourceMemory:
             lines = file_lines(current or "")
             header = result.splitlines()[0]
             full = re.fullmatch(re.escape(f"[{path}]") + r" (\d+) lines(?: total)?", header)
-            part = re.fullmatch(re.escape(f"[{path}]") + r" lines (\d+)-(\d+) of (\d+)", header)
+            part = re.fullmatch(re.escape(f"[{path}]") + r" lines ([\d,-]+) of (\d+)", header)
             if full:
-                start, end, total = 1, int(full[1]), int(full[1])
+                total = int(full[1])
+                spans = [(1, total)]
             elif part:
-                start, end, total = map(int, part.groups())
+                total = int(part[2])
+                spans = _parse_ranges(part[1], total)
             else:
                 return
             if total != len(lines):
@@ -78,7 +81,8 @@ class SourceMemory:
             numbered = re.findall(r"^\s*(\d+) \| (.*)$", result, re.MULTILINE)
             # The tool output and digest must describe the same snapshot. A
             # concurrent edit between the tool read and this read invalidates it.
-            if [int(n) for n, _ in numbered] != list(range(start, end + 1)):
+            expected_numbers = [number for start, end in spans for number in range(start, end + 1)]
+            if [int(number) for number, _ in numbered] != expected_numbers:
                 return
             if not numbered or any(not 1 <= int(n) <= len(lines) or lines[int(n) - 1].rstrip() != text
                                    for n, text in numbered):
@@ -92,8 +96,10 @@ class SourceMemory:
         while sum(len(v[2]) + len(v[0]) + 100 for v in self.entries.values()) > self.limit:
             self.entries.pop(next(iter(self.entries)))
 
-    def invalidate(self):
-        self.entries.clear()
+    def invalidate(self, path):
+        stale_keys = [key for key, (entry_path, *_) in self.entries.items() if entry_path == path]
+        for key in stale_keys:
+            del self.entries[key]
 
     def render(self, retained_rounds, max_chars=None):
         blocks = []

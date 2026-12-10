@@ -791,6 +791,43 @@ def _failure_target(name: str, arguments: dict) -> str:
     return f"{name}:{arguments.get('method') or arguments.get('path') or ''}"
 
 
+def _write_target_paths(name: str, arguments: dict) -> list[str]:
+    """The paths a write call may change: both ends of a rename, a copy's destination, else its path."""
+    if name == "rename_file":
+        candidate_paths = [arguments.get("source_path"), arguments.get("destination_path")]
+    elif name == "copy_file":
+        candidate_paths = [arguments.get("destination_path")]
+    elif name in WRITE_TOOLS:
+        candidate_paths = [arguments.get("path")]
+    else:
+        candidate_paths = []
+    return [path for path in candidate_paths if path]
+
+
+def _path_revision(state: dict, path: str) -> str | None:
+    """A path's content revision now; None when the path cannot be resolved or read."""
+    try:
+        return revision(_read_current(state, path))
+    except (OSError, ValueError):
+        return None
+
+
+def _path_revisions(state: dict | None, paths: list[str]) -> dict[str, str | None]:
+    """Each path's content revision now; empty without an app to read from."""
+    if not (state and state.get("target_app_name")):
+        return {}
+    return {path: _path_revision(state, path) for path in paths}
+
+
+def _changed_write_targets(state: dict | None, write_targets: list[str],
+                           revisions_before: dict[str, str | None]) -> list[str]:
+    """The targets whose content changed since ``revisions_before``; all of them when none can be read."""
+    revisions_after = _path_revisions(state, write_targets)
+    if not revisions_after:
+        return list(write_targets)
+    return [path for path in write_targets if revisions_after[path] != revisions_before[path]]
+
+
 #: Parts of an error line that vary between two runs of the same failure.
 _VOLATILE = _re.compile(r"\bline \d+|0x[0-9a-fA-F]+|\d{4}-\d\d-\d\d[ T][\d:.]+|\b\d+(?:\.\d+)?\s*(?:ms|s|seconds)\b")
 
@@ -2155,6 +2192,8 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
             tool_raised = False
             read_by_helper = False  # the model gets the reader's answer, not the source text
             target = _failure_target(name, arguments)
+            write_targets = _write_target_paths(name, arguments)
+            revisions_before = _path_revisions(state, write_targets)
             cause_guarded = name not in WRITE_TOOLS and name not in CAUSE_GUARD_EXEMPT
             known_cause = failure_causes.get(target) if cause_guarded else None
             repeated_cause = (isinstance(known_cause, dict) and known_cause.get("count", 0) >= FAILURE_CAUSE_LIMIT
@@ -2257,19 +2296,21 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
             if source_memory and name == "read_file" and not duplicate_call and not read_by_helper:
                 source_memory.record(arguments, result, label)
             if name in WRITE_TOOLS:
-                if source_memory:
-                    source_memory.invalidate()
-                # A failed write can still have partially changed the file.
-                seen_calls.clear()
-                seen_results.clear()
+                if tool_invoked:
+                    # Compared on disk, not by the result: a failed write can still have partially changed a file.
+                    changed_targets = _changed_write_targets(state, write_targets, revisions_before)
+                    for changed_path in changed_targets:
+                        if source_memory:
+                            source_memory.invalidate(changed_path)
+                    if changed_targets:
+                        # A search or listing may cover any file, so every earlier result is stale.
+                        seen_calls.clear()
+                        seen_results.clear()
                 if result.startswith(("WRITE_OK:", "EDIT_OK:", "COPY_OK:", "RENAME_OK:", "DELETE_OK:")):
                     round_had_write = True
                     history["write_generation"] = history.get("write_generation", 0) + 1
-                    changed_paths = ([arguments.get("source_path"), arguments.get("destination_path")]
-                                     if name == "rename_file" else
-                                     [arguments.get("destination_path")] if name == "copy_file" else [arguments.get("path")])
-                    for path_arg in changed_paths:
-                        if path_arg and path_arg not in edited_paths:
+                    for path_arg in write_targets:
+                        if path_arg not in edited_paths:
                             edited_paths.append(path_arg)
                 active_journal = checkpoint.journal()
                 if active_journal and tool_invoked:
