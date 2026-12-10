@@ -97,8 +97,17 @@ def run_health_checks(app_name: str, edits: list[dict]) -> HealthReport:
     return HealthReport(results)
 
 
+def run_checks(checker, app_name: str, paths: list[str]) -> HealthReport:
+    """Run one mechanical checker against the given files."""
+    return HealthReport(_isolated_checks(checker, app_name, paths))
+
+
 def run_query_schema_checks(app_name: str, paths: list[str]) -> HealthReport:
-    return HealthReport(_isolated_checks(_query_schema_checks, app_name, paths))
+    return run_checks(_query_schema_checks, app_name, paths)
+
+
+def run_wiring_checks(app_name: str, paths: list[str]) -> HealthReport:
+    return run_checks(_wiring_checks, app_name, paths)
 
 
 def _declared_fields(app_name: str, doctype: str) -> set[str]:

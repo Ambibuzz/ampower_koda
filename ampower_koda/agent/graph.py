@@ -59,7 +59,9 @@ from ampower_koda.agent.plan_contract import (
     repair_feedback,
     validate_plan,
 )
-from ampower_koda.agent.checks import run_health_checks, run_query_schema_checks, CheckResult, HealthReport
+from ampower_koda.agent.checks import (
+    run_health_checks, run_query_schema_checks, run_wiring_checks, CheckResult, HealthReport,
+)
 from ampower_koda.agent.execution_contract import (
     completion_report_problem, extract_json_object,
     load_plan, read_snapshot, change_evidence, review_decision, completion_report, revision, renamed_sources,
@@ -3247,6 +3249,35 @@ def _review_paths(state: dict, task_paths) -> list[str]:
     return list(dict.fromkeys(task_paths if task_paths is not None else state.get("prior_changed_paths") or []))
 
 
+def _changed_module_prefixes(app_name: str, changed_paths: list[str]) -> set[str]:
+    """The dotted module names of the changed Python files, in app-root and nested-package spelling."""
+    prefixes = set()
+    for path in changed_paths:
+        normalized = path.replace("\\", "/")
+        if not normalized.endswith(".py"):
+            continue
+        module = normalized[:-3].replace("/", ".")
+        prefixes.add(f"{app_name}.{module}")
+        if module.startswith(app_name + "."):
+            prefixes.add(module)
+    return prefixes
+
+
+def _calls_changed_module(result_name: str, prefixes: set[str]) -> bool:
+    """Whether a wiring result ("wiring:path -> dotted.method") calls a method of a changed module."""
+    _, arrow, method = result_name.partition(" -> ")
+    if not arrow:
+        return False
+    return any(method.startswith(prefix + ".") for prefix in prefixes)
+
+
+def _neighbor_wiring_results(app_name: str, neighbor_paths: list[str], changed_paths: list[str]) -> list[CheckResult]:
+    """The wiring results of unchanged neighbors that call into a module this run changed."""
+    prefixes = _changed_module_prefixes(app_name, changed_paths)
+    report = run_wiring_checks(app_name, neighbor_paths)
+    return [result for result in report.results if _calls_changed_module(result.name, prefixes)]
+
+
 def _integration_neighbor_paths(state: dict, paths: list[str], changed_paths: list[str]) -> list[str]:
     """Add unchanged JS callers of changed Python endpoint modules.
 
@@ -3257,15 +3288,7 @@ def _integration_neighbor_paths(state: dict, paths: list[str], changed_paths: li
     missing inner package segment is itself a common Frappe wiring defect.
     """
     app_name = state.get("target_app_name", "")
-    prefixes = set()
-    for path in changed_paths:
-        normalized = path.replace("\\", "/")
-        if not normalized.endswith(".py"):
-            continue
-        module = normalized[:-3].replace("/", ".")
-        prefixes.add(f"{app_name}.{module}")
-        if module.startswith(app_name + "."):
-            prefixes.add(module)
+    prefixes = _changed_module_prefixes(app_name, changed_paths)
     if not prefixes:
         return list(dict.fromkeys(paths))
     root = frappe.get_app_path(app_name)
@@ -3420,8 +3443,8 @@ def review_node(state: dict) -> dict:
     baseline = _without_redacted(state, state.get("execution_baseline") or {})
     changes, diff = change_evidence(baseline, lambda p: _read_current(state, p))
     changed_paths = [e["path"] for e in changes]
-    paths = _integration_neighbor_paths(
-        state, list(dict.fromkeys(_review_paths(state, allowed) + changed_paths)), changed_paths)
+    own_paths = list(dict.fromkeys(_review_paths(state, allowed) + changed_paths))
+    paths = _integration_neighbor_paths(state, own_paths, changed_paths)
     reviewed_content = {p: _read_current(state, p) for p in paths}
     moved = renamed_sources(state.get("file_moves") or [], lambda p: _read_current(state, p))
     deletions = _approved_deletions(state)
@@ -3432,7 +3455,11 @@ def review_node(state: dict) -> dict:
     check_paths = [p for p in paths if p not in moved and p not in deletions
                    and reviewed_content.get(p) is not None
                    and not (p in prior_deleted and reviewed_content.get(p) is None)]
-    health = run_health_checks(state["target_app_name"], [{"path": p} for p in check_paths])
+    own_check_paths = [path for path in check_paths if path in own_paths]
+    neighbor_check_paths = [path for path in check_paths if path not in own_paths]
+    health = run_health_checks(state["target_app_name"], [{"path": path} for path in own_check_paths])
+    # An unchanged neighbor's other defects predate this run, so only its calls into changed modules count.
+    health.results.extend(_neighbor_wiring_results(state["target_app_name"], neighbor_check_paths, changed_paths))
     health.results.extend(
         CheckResult(f"exists:{p}", False, "A file this task changed is missing")
         for p in changed_paths
