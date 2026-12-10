@@ -181,13 +181,7 @@ class LangChainChatModel:
                 options["extra_body"] = {**extra, "session_id": session_id}
         check_active(reserve=MODEL_TIME_RESERVE)
         try:
-            reply = model.invoke(messages, max_tokens=request.max_tokens, **options)
-        except TypeError:
-            # Not every LangChain provider accepts a per-call max_tokens.
-            try:
-                reply = model.invoke(messages, **options)
-            except Exception as error:
-                return self._failed("the model call failed", error)
+            reply = _invoke_capped(model, messages, request.max_tokens, **options)
         except Exception as error:
             return self._failed("the model call failed", error)
 
@@ -512,6 +506,15 @@ def _usage(reply) -> TurnUsage:
     )
 
 
+def _invoke_capped(model, messages, max_tokens: int, **options):
+    """``model.invoke`` with a per-call ``max_tokens``.
+
+    Every client ``graph._get_llm`` builds takes one (GeminiChat renames it), so a TypeError is a
+    bug to surface, never a cue to resend the call with no limit.
+    """
+    return model.invoke(messages, max_tokens=max_tokens, **options)
+
+
 # Seam 2 — the utility model
 
 
@@ -532,7 +535,7 @@ class LangChainUtility:
         check_active(reserve=MODEL_TIME_RESERVE)
         messages = [SystemMessage(content=system), HumanMessage(content=user)]
         try:
-            reply = self.llm.invoke(messages, max_tokens=max_tokens)
+            reply = _invoke_capped(self.llm, messages, max_tokens)
         except Exception as error:
             log_agent_error(
                 "Koda core: utility model",

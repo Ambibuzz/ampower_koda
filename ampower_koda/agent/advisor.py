@@ -97,8 +97,10 @@ def directive(notes: list[dict]) -> str:
 
 
 class Advisor:
-    def __init__(self, llm, contract: str, *, max_calls: int = MAX_CALLS, every: int = ADVISE_EVERY):
-        self.llm = llm
+    """``invoke(messages) -> reply`` makes one model call; the caller sets its output cap and caching."""
+
+    def __init__(self, invoke, contract: str, *, max_calls: int = MAX_CALLS, every: int = ADVISE_EVERY):
+        self.invoke = invoke
         self.max_calls = max_calls
         self.every = max(1, every)
         self.pending: list[str] = []
@@ -119,7 +121,7 @@ class Advisor:
         self.calls += 1
         messages = [*self.messages, HumanMessage(content="\n\n".join(self.pending))]
         self.pending = []
-        reply = self.llm.invoke(messages)
+        reply = self.invoke(messages)
         text = _text(reply.content)
         self.messages = [*messages, AIMessage(content=text)]
         fresh = [note for note in parse_notes(text) if note["note"] not in self.given]

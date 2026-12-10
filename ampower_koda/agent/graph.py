@@ -227,6 +227,8 @@ def _uncalled_whitelisted(app_name: str, baseline: dict, changed_paths: list[str
 # Output is billed as generated, so a high ceiling costs nothing unused.
 MODEL_ROUND_OUTPUT_TOKENS = 32000
 MODEL_FINAL_OUTPUT_TOKENS = 8192
+# A few JSON notes plus low-effort reasoning; the final call's cap, so the reasoning budget below still fits.
+ADVISOR_OUTPUT_TOKENS = MODEL_FINAL_OUTPUT_TOKENS
 # Reasoning budget for ALWAYS_REASONING models: half the smallest per-call cap, so every call keeps room.
 MODEL_REASONING_BUDGET_TOKENS = MODEL_FINAL_OUTPUT_TOKENS // 2
 # OpenRouter families that reason on every call (GLM 4.5+, DeepSeek R1, QwQ, "thinking" variants).
@@ -748,7 +750,7 @@ def _claude_llm(model: str, api_key: str, reasoning_effort: str | None = None):
         options["thinking"] = deepcopy(CLAUDE_ADAPTIVE_THINKING)
         options["output_config"] = {"effort": _effort_for(catalog_entry or {}, reasoning_effort)}
         options["betas"] = [CLAUDE_THINKING_BINDING_BETA]
-    # Calls that send no cap of their own (the advisor) get a round's worth, not the library's default.
+    # Calls that send no cap of their own get a round's worth, not the library's default.
     default_cap = MODEL_ROUND_OUTPUT_TOKENS
     if max_output_tokens:
         default_cap = min(default_cap, max_output_tokens)
@@ -932,13 +934,9 @@ def _tool_result_succeeded(result: str) -> bool:
 
 
 def _invoke_limited(model, messages: list, max_tokens: int):
-    """Apply an output ceiling where the provider supports a per-call limit."""
+    """One capped model call (``koda_core._invoke_capped``) inside the request's deadline checks."""
     check_active(reserve=MODEL_TIME_RESERVE)
-    try:
-        result = model.invoke(messages, max_tokens=max_tokens)
-    except TypeError:
-        check_active(reserve=MODEL_TIME_RESERVE)
-        result = model.invoke(messages)
+    result = koda_core._invoke_capped(model, messages, max_tokens)
     check_active()
     return result
 
@@ -2398,8 +2396,20 @@ def _implementation_advisor(state: dict, provider: str, model: str, request_name
     contract = ("## USER REQUEST\n" + str(state.get("user_message") or "")[:3000]
                 + "\n\n## ACCEPTANCE CRITERIA\n" + "\n".join(f"{i}. {c}" for i, c in enumerate(criteria, 1)))
     # Low effort: it reads one round's diff, it does not plan.
-    return Advisor(_get_llm(provider=provider, model=model, session_id=request_name, reasoning_effort="low"),
-                   contract)
+    llm = _get_llm(provider=provider, model=model, session_id=request_name, reasoning_effort="low")
+    rolling_enabled = ENABLE_PROMPT_CACHE and _uses_explicit_prompt_cache(provider, model)
+    cache_markers = {}
+
+    def invoke(messages: list):
+        # Marked like the main loop: fixed boundaries on its system prompt and contract, and, where
+        # the provider takes them, rolling ones on its newest messages, since its conversation only grows.
+        system_message = _build_system_message(provider, messages[0].content, model)
+        contract_message = _build_task_message(provider, messages[1].content, model)
+        marked = rolling_messages([system_message, contract_message, *messages[2:]], cache_markers,
+                                  enabled=rolling_enabled)
+        return _invoke_limited(llm, marked, ADVISOR_OUTPUT_TOKENS)
+
+    return Advisor(invoke, contract)
 
 
 def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool, max_rounds: int = 20,
