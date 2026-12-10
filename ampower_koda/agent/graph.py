@@ -67,7 +67,7 @@ from ampower_koda.agent.execution_contract import (
     load_plan, read_snapshot, change_evidence, review_decision, completion_report, revision, renamed_sources,
 )
 from ampower_koda.agent.execution_evidence import source_context, SourceMemory
-from ampower_koda.agent.history_prune import describe_call, drop_followups, prune_price, prune_rounds
+from ampower_koda.agent.history_prune import describe_call, prune_price, prune_rounds
 from ampower_koda.agent.prompts import get_review_prompt, get_system_prompt
 
 
@@ -3672,8 +3672,6 @@ def review_node(state: dict) -> dict:
             # against the old revision, may run again.
             for key in ("seen_calls", "seen_results", "failed_calls", "failure_causes"):
                 history.setdefault(key, {}).clear()
-            # Each recheck restates the prior finding and the full current delta.
-            drop_followups(history, "review_recheck")
             _queue_followup(
                 history,
                 str(history.get("last_verdict") or state.get("review_notes") or ""),
