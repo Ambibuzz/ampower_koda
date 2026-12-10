@@ -324,7 +324,8 @@ def get_plan_feedback_prompt(feedback: str, edited_plan_json: str = "") -> str:
     return (
         "## PLAN FEEDBACK FROM THE USER\n" + feedback + edited + "\n\n"
         "The user reviewed your plan and asks for this. Investigate further only where the feedback needs "
-        "evidence you have not read, then call submit_plan with the revised plan and findings. The feedback "
+        "evidence you have not read, then call submit_plan with the revised plan and findings. Your earlier "
+        "findings are kept; put in findings only what this revision established or corrects. The feedback "
         "settles the question it answers: the first assumption records the reading it chose."
     )
 

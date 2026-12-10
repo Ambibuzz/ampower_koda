@@ -106,17 +106,34 @@ def load(request_name: str, kind: str = IMPLEMENTATION) -> dict:
 #: Submits whose independent coverage check may fail before the plan is accepted without it.
 MAX_COVERAGE_FAILURES = 2
 
+REVISION_FINDINGS_HEADING = "\n\n## Revision findings (supersede the above where they differ)\n"
+
+
+def _merged_findings(prior: str, revision: str) -> str:
+    """The original findings, which approval would otherwise lose, and the latest revision's.
+
+    An earlier revision's section is replaced, so feedback rounds do not grow the findings.
+    """
+    if not prior:
+        return revision
+    if not revision:
+        return prior
+    original = prior.split(REVISION_FINDINGS_HEADING, 1)[0]
+    return original + REVISION_FINDINGS_HEADING + revision
+
 
 class PlanSink:
     """What ``submit_plan`` does during investigation: validate, check, accept."""
 
-    def __init__(self, state: dict, coverage=None):
+    def __init__(self, state: dict, coverage=None, prior_findings: str = ""):
         self.state = state
         self.coverage = coverage
+        self.prior_findings = str(prior_findings or "").strip()
         self.checked = False
         self.failures = 0
         self.plan = None
         self.findings = ""
+        self.findings_returned = False
 
     def accept(self, plan, findings: str) -> str:
         raw = plan
@@ -134,6 +151,19 @@ class PlanSink:
                                               app_name=app_name, suggest=graph._plan_path_candidates(app_name))
         except PlanValidationError as error:
             return "SUBMIT_FAILED: fix these and submit again:\n- " + "\n- ".join(error.issues)
+        findings_text = str(findings or "").strip()
+        # At approval the raw reads are removed and only the plan and findings remain. A revision
+        # keeps the earlier findings, so it may add nothing of its own.
+        findings_missing = not findings_text and not self.prior_findings
+        # Sent back only once: PLAN_SUBMIT_ROUNDS is small, and repeated rejection could end
+        # planning without any plan. The loop lets the same call through after this rejection.
+        if findings_missing and not self.findings_returned:
+            self.findings_returned = True
+            return (graph.FINDINGS_MISSING + " At approval your raw reads are "
+                    "removed and only the plan and findings remain, so put in the findings, as path:line "
+                    "evidence: current behavior, exact field and column names, verified example records "
+                    "and values, the reference contract (KEEP/CHANGE) or inventory where one applies, "
+                    "and what you could not verify. Submit again with the same plan.")
         if self.coverage is not None and not self.checked:
             # Checked once; the checker sees only the request and the plan. Marked only once it
             # answers: a checker that raised runs again on the next submit, and one that keeps
@@ -148,12 +178,13 @@ class PlanSink:
                 gaps = []
             self.checked = True
             if gaps:
-                return ("SUBMIT_FAILED: an independent check of the plan against the request found:\n- "
+                return (graph.COVERAGE_GAPS + "\n- "
                         + "\n- ".join(gaps)
                         + "\nThe checker saw only the request and the plan, not the code. Revise the plan where "
                         "it drops what the user asked for; where it already delivers it (for example through "
                         "a control kept from the reference), say so in assumptions and submit it unchanged.")
-        self.plan, self.findings = plan, str(findings or "").strip()
+        self.plan = plan
+        self.findings = _merged_findings(self.prior_findings, findings_text)
         return f"PLAN_ACCEPTED: {len(plan['tasks'])} task(s) sent to the user for approval. Stop here."
 
 
@@ -229,7 +260,8 @@ def plan_node(state: dict) -> dict:
                       if current and current != history.get("proposed_plan") else "")
             graph._queue_directive(history, get_plan_feedback_prompt(feedback, edited))
         # The user's answer outranks a second opinion on the request's words.
-        sink = PlanSink(state, None if feedback else coverage)
+        prior_findings = state.get("understanding_summary", "") if feedback else ""
+        sink = PlanSink(state, None if feedback else coverage, prior_findings=prior_findings)
         prompt = history["task_prompt"]
         session = {"plan_sink": sink, "explorer": _explorer(state, llm, provider, request_name),
                    "skill_declarer": graph.skill_declarer(state, "plan"),

@@ -125,6 +125,14 @@ TOOL_FAILURE_PREFIXES = (
 )
 #: Tools whose failures say what to fix in the arguments, not a cause in the code.
 CAUSE_GUARD_EXEMPT = {"submit_plan", "explore", "declare_work"}
+#: How the submit_plan rejections that PlanSink gives only once begin: the same call sent again
+#: gets past them, so it is not a blind retry. session.py builds those messages from these.
+FINDINGS_MISSING = "SUBMIT_FAILED: findings are missing."
+COVERAGE_GAPS = "SUBMIT_FAILED: an independent check of the plan against the request found:"
+ONE_TIME_SUBMIT_REJECTIONS = (FINDINGS_MISSING, COVERAGE_GAPS)
+#: Final replies a turn sends back in place per kind: prose where planning needs submit_plan
+#: (per planning phase), and a report that fails ``validate_final`` (per turn).
+MAX_REPLY_NUDGES = 2
 #: How the review notes that mean "carry on", not "fix a finding", begin. session.py keeps those
 #: in the implementation conversation, so the notes are built from these and never retyped.
 CALL_LIMIT_NOTE = "Implementation reached its call limit"
@@ -1701,7 +1709,7 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
     compacted: list[str] = history.setdefault("compacted", [])  # summary lines for dropped (older) rounds
     followups: list[dict] = history.setdefault("followups", [])  # see _queue_followup
     edited_paths: list[str] = []
-    if state and state.get("execution_tasks"):
+    if state and state.get("target_app_name"):
         source_memory = history.get("source_memory") or SourceMemory(lambda path: _read_current(state, path))
         history["source_memory"] = source_memory
     else:
@@ -1737,6 +1745,11 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
            "instead of resolving it in thought." if require_writes else
            "read or run the one thing your next conclusion needs, or give your answer with what you "
            "already know.")
+    )
+    report_reasks = 0
+    PROSE_NUDGE_TEXT = (
+        "Prose is not a plan. Continue investigating with tools, or call submit_plan with the plan "
+        "and your findings."
     )
 
     cut_off_replies = 0
@@ -2094,16 +2107,32 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
             _queue_directive(history, OVERTHINK_TEXT)
             continue
         if not getattr(response, "tool_calls", None):
+            # A turn that must end on a tool call (stop_when) is not over when the model writes prose.
+            # Counted in the history, so planning's forced submit turn shares the phase's nudges.
+            prose_nudges = int(history.get("prose_nudges", 0))
+            prose_can_be_nudged = (
+                stop_when is not None
+                and round_num + 1 < max_rounds
+                and prose_nudges < MAX_REPLY_NUDGES
+            )
+            if prose_can_be_nudged:
+                prose_nudges += 1
+                history["prose_nudges"] = prose_nudges
+                _publish_agent_log(request_name, "prose_reply_nudged", round=label, attempt=prose_nudges)
+                _queue_followup(history, response_text, PROSE_NUDGE_TEXT)
+                continue
             # No-op claims are assessed by review; never force an unnecessary edit.
             problem = validate_final(response_text) if (validate_final and not last_truncated) else ""
-            if problem and round_num + 1 < max_rounds:
+            if problem and round_num + 1 < max_rounds and report_reasks < MAX_REPLY_NUDGES:
                 # Prose instead of the report while calls remain: the turn is not
                 # over. Say what is missing and keep the tools available, rather
                 # than ending the turn and re-asking with the tools gone.
-                _publish_agent_log(request_name, "report_rejected", round=label, problem=problem[:300])
+                report_reasks += 1
+                _publish_agent_log(request_name, "report_rejected", round=label, problem=problem[:300],
+                                   attempt=report_reasks)
                 _queue_followup(
                     history, response_text,
-                    "REPORT REJECTED: " + problem + " If the task is unfinished, continue with tools; "
+                    "REPORT REJECTED: " + problem + " If your work is unfinished, continue with tools; "
                     "otherwise reply with only the JSON report.",
                 )
                 continue
@@ -2141,8 +2170,12 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
             duplicate_call = prior_round is not None and prior_round in retained_numbers
             # A call that failed is not re-run unchanged until something else succeeds.
             prior_failure = failed_calls.get(call_key)
+            prior_result = str(prior_failure.get("result", "")) if isinstance(prior_failure, dict) else ""
+            # PlanSink gives these rejections once, so the same submit_plan now gets a different answer.
+            resubmit_invited = name == "submit_plan" and prior_result.startswith(ONE_TIME_SUBMIT_REJECTIONS)
             unchanged_failed_call = (
-                isinstance(prior_failure, dict)
+                not resubmit_invited
+                and isinstance(prior_failure, dict)
                 and int(prior_failure.get("generation", -1)) == progress_generation
             )
 

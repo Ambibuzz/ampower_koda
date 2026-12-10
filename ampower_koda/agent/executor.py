@@ -463,6 +463,7 @@ def run_planning_phase(request_name: str, plan_feedback: str = "") -> None:
             initial.update({
                 "plan_feedback": plan_feedback,
                 "plan_object": json.loads(doc.plan_json or "{}"),
+                "understanding_summary": _extract_understanding(doc),
                 "stage_log": _parse_stage_log(doc.stage_log or ""),
                 "tokens_used": int(doc.tokens_used or 0),
             })
