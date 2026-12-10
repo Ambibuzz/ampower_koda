@@ -10,7 +10,7 @@ from ..errors import CoreError
 from ..tokens import estimate_tokens
 from .prompt import Message
 
-BlockKind = Literal["prose", "context", "tool_use", "tool_result"]
+BlockKind = Literal["prose", "context", "note", "tool_use", "tool_result"]
 Role = Literal["user", "assistant"]
 
 
@@ -20,7 +20,9 @@ class Block:
 
     role: Role
     kind: BlockKind = "prose"
-    """Context snapshots are evidence, not user requests pinned by compaction."""
+    """Context snapshots are evidence, not user requests pinned by compaction. A note is
+    harness-written user-role text (a compaction summary, a nudge): never a request, never
+    a turn start."""
     text: str = ""
 
     tool: str = ""
@@ -66,6 +68,11 @@ class Block:
     def is_prose(self) -> bool:
         return self.kind == "prose"
 
+    @property
+    def is_request(self) -> bool:
+        """Text the user wrote: compaction keeps it verbatim and a turn starts at it."""
+        return self.role == "user" and self.is_prose
+
     def elided_to(self, stub: str) -> Block:
         """Return this result with its bytes replaced by ``stub``."""
         return replace(self, text=stub, elided=True, tokens=estimate_tokens(stub))
@@ -83,7 +90,7 @@ class Transcript:
         return tuple(
             index
             for index, block in enumerate(self.blocks)
-            if block.role == "user" and block.is_prose and not self._open_pair_at(index)
+            if block.is_request and not self._open_pair_at(index)
         )
 
     def _open_pair_at(self, index: int) -> bool:
@@ -124,7 +131,7 @@ class Transcript:
             Message(
                 role=block.role,
                 text=block.text,
-                plain=block.kind in ("prose", "context", "tool_result"),
+                plain=block.kind in ("prose", "context", "note", "tool_result"),
                 tokens=block.tokens,
             )
             for block in self.blocks

@@ -73,7 +73,6 @@ from ampower_koda.agent.core import (
 from ampower_koda.agent.core.constants import DEFAULT_ARCHITECT_MODEL
 from ampower_koda.agent.git_ops import get_repo_root, run_git, worktree_signature
 from ampower_koda.agent.core.contracts.escalation import SideUsage
-from ampower_koda.agent.core.elide.compact import SUMMARY_HEADER
 from ampower_koda.agent.core.contracts.model import Completion
 from ampower_koda.agent.core.retrieval.excerpts import excerpt
 from ampower_koda.agent.core.retrieval.query import plain_query
@@ -359,7 +358,7 @@ def _round_text(transcript, index: int) -> str:
     previous = transcript.blocks[index - 1]
     if previous.role != "assistant" or not previous.is_prose:
         return ""
-    if previous.text.startswith(SUMMARY_HEADER) or not previous.text.strip():
+    if not previous.text.strip():
         return ""
     return previous.text
 

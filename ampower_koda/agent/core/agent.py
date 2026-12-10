@@ -9,7 +9,6 @@ from dataclasses import replace
 from .budget.allocator import allocate
 from .budget.request import MESSAGE_OVERHEAD, cleanup_target, input_limit, serialized_tokens
 from .constants import (
-    COMPACTION_MAX_OUTPUT_TOKENS,
     DEFAULT_ARCHITECT_MODEL,
     MAX_OUTPUT_TOKENS,
     MAX_ROUNDS,
@@ -32,7 +31,7 @@ from .contracts.model import UtilityModel
 from .contracts.prompt import PromptBudget
 from .contracts.transcript import Block, Transcript
 from .elide.collapse import READ_TOOLS
-from .elide.compact import compact_for_request
+from .elide.compact import SUMMARY_LIMIT_TOKENS, compact_for_request
 from .elide.hotcold import hot_cold
 from .fold.document import SessionState
 from .fold.run import fold_turn
@@ -195,11 +194,11 @@ def _rounds(state, *, working, model, model_id, host, role_prompt,
     for _ in range(state.meters.max_rounds):
         decision = gates.check(state.meters)
         if decision.nudge is not None and not forced:
-            state.transcript = _append(state.transcript, "user", decision.nudge.text)
+            state.transcript = _append(state.transcript, "user", decision.nudge.text, kind="note")
             state.notes = (*state.notes, f"nudge: {decision.reason}")
             forced = decision.force_terminal
         if pending_nudge is not None:
-            state.transcript = _append(state.transcript, "user", pending_nudge)
+            state.transcript = _append(state.transcript, "user", pending_nudge, kind="note")
             pending_nudge = None
 
         request = _prepare_request(state, working=working, model=model, model_id=model_id,
@@ -418,8 +417,8 @@ def _prepare_request(state, *, working, model, model_id, role, max_output_tokens
     if pruned_size <= target:
         return request
     pruned = state.transcript
-    pinned = sum(b.tokens for b in original.blocks if b.role == "user" and b.is_prose)
-    keep = max(0, int((target - fixed) / scale) - pinned - COMPACTION_MAX_OUTPUT_TOKENS)
+    pinned = sum(b.tokens for b in original.blocks if b.is_request)
+    keep = max(0, int((target - fixed) / scale) - pinned - SUMMARY_LIMIT_TOKENS)
     # Summarize the original evidence, not the stubs from the pruning attempt.
     reduced = compact_for_request(original, summariser=utility,
                                   keep_tokens=keep,
