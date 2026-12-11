@@ -252,7 +252,9 @@ ROADMAP_MAX_COORDINATES: Final[int] = 24
 
 KEEP_RAW_TURNS: Final[int] = 3
 
-COMPACTION_MAX_OUTPUT_TOKENS: Final[int] = 700
+COMPACTION_SUMMARY_TOKENS: Final[int] = 700
+"""The summary length the compaction prompt asks for. The call may return up to twice
+this, for overshoot and brief reasoning; only text beyond that is cut."""
 
 FOLD_MAX_OUTPUT_TOKENS: Final[int] = 900
 

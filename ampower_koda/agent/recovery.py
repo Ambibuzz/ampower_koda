@@ -25,6 +25,7 @@ loop forever; it is not the normal stop.
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Callable
@@ -118,7 +119,8 @@ def truncated_usage(exc, raw) -> tuple[int, object]:
     return int(details.get("reasoning") or 0), raw
 
 
-_CAP_WORDS = re.compile(r"max_(?:completion_|output_)?tokens", re.IGNORECASE)
+# Google writes the field as maxOutputTokens.
+_CAP_WORDS = re.compile(r"max_?(?:completion_|output_?)?tokens", re.IGNORECASE)
 
 
 _NUMBER = r"(\d[\d,]*)"
@@ -138,9 +140,25 @@ _WINDOW_THEN_TOTAL = re.compile(rf"context length is {_NUMBER} tokens.{{0,40}}?r
                                 re.IGNORECASE)
 
 
+def _http_status(exc) -> int | None:
+    """The HTTP status of a provider error.
+
+    The LangChain Gemini adapter's error carries none of its own: Google's error, on ``__cause__``,
+    has it as ``code``. OpenAI's ``code`` is a word, so ``status_code`` is read first.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        return status
+    for error in (exc, exc.__cause__):
+        code = getattr(error, "code", None)
+        if isinstance(code, int):
+            return code
+    return None
+
+
 def rejected_cap(exc) -> bool:
     """Whether a provider 400 says the output cap we sent is too large."""
-    status = getattr(exc, "status_code", None)
+    status = _http_status(exc)
     if status not in (400, 422):
         return False
     text = str(getattr(exc, "message", None) or exc)
@@ -180,6 +198,11 @@ def _bad_request_errors() -> tuple:
         errors.append(AnthropicBadRequest)
     except ImportError:  # pragma: no cover - provider SDK absent
         pass
+    # Not imported here: Google's SDK is slow to load, and only a Gemini run, which has loaded it,
+    # can raise its error. It wraps every Google 4xx, so rejected_cap reads the status.
+    gemini_models = sys.modules.get("langchain_google_genai.chat_models")
+    if gemini_models is not None:
+        errors.append(gemini_models.ChatGoogleGenerativeAIError)
     return tuple(errors)
 
 

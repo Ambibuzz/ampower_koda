@@ -5,20 +5,13 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
-from ampower_koda.agent import reasoning_catalog
-
-
-PROVIDER_KEY_FIELDS = {
-    "OpenAI": ("openai_api_key", "OpenAI API Key"),
-    "Gemini": ("google_api_key", "Google API Key"),
-    "Claude": ("anthropic_api_key", "Anthropic API Key"),
-    "OpenRouter": ("openrouter_api_key", "OpenRouter API Key"),
-}
+from ampower_koda.agent import koda_core, reasoning_catalog
 
 
 class AgentSettings(Document):
     def validate(self):
         self._validate_provider_key()
+        self._fill_blank_default_model()
         self._validate_langsmith()
         if self.has_value_changed("default_ai_model") or self.has_value_changed("default_ai_provider"):
             reasoning_catalog.refuse_older_model(self.default_ai_provider, self.default_ai_model)
@@ -28,11 +21,21 @@ class AgentSettings(Document):
             return
 
         provider = self.default_ai_provider or "OpenAI"
-        field, label = PROVIDER_KEY_FIELDS.get(provider, PROVIDER_KEY_FIELDS["OpenAI"])
-        if not getattr(self, field, None):
+        if not koda_core.provider_api_key(provider, settings=self):
+            label = koda_core.provider_key_source(provider).label
             frappe.throw(
                 _("{0} is required when {1} is the default provider").format(label, provider)
             )
+
+    def _fill_blank_default_model(self):
+        # Filled rather than refused, so a site saved before the model was required can still save other changes.
+        if not self.enable_ai_agent:
+            return
+
+        if not (self.default_ai_model or "").strip():
+            provider = self.default_ai_provider or "OpenAI"
+            fallback_model = koda_core.PROVIDER_DEFAULT_MODELS["OpenAI"]
+            self.default_ai_model = koda_core.PROVIDER_DEFAULT_MODELS.get(provider, fallback_model)
 
     def _validate_langsmith(self):
         """Tracing on with no key is the failure worth catching here.

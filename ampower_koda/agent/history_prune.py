@@ -299,11 +299,3 @@ def _prune(rounds: list[dict], write_tools, *, dry_run: bool, reasoning: bool, t
             if not dry_run:
                 entry["ai"] = ai
     return freed, first, sizes, after_round
-
-
-def drop_followups(history: dict, kind: str) -> int:
-    """Remove every queued follow-up of ``kind``; returns how many were removed."""
-    followups = history.get("followups") or []
-    kept = [f for f in followups if f.get("kind") != kind]
-    history["followups"] = kept
-    return len(followups) - len(kept)

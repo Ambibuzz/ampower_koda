@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from ..constants import COMPACTION_MAX_OUTPUT_TOKENS
+from ..constants import COMPACTION_SUMMARY_TOKENS
 from ..contracts.escalation import SideUsage
 from ..contracts.model import UtilityModel
 from ..contracts.transcript import Block, Transcript
@@ -17,6 +17,9 @@ CLIFF_SYSTEM = (
 )
 
 SUMMARY_HEADER = "[compacted session summary]"
+
+SUMMARY_LIMIT_TOKENS = 2 * COMPACTION_SUMMARY_TOKENS
+"""The compaction call's output cap, and the most a summary can add to the request."""
 
 
 def compact_for_request(
@@ -40,26 +43,35 @@ def compact_for_request(
     for index, block in enumerate(blocks[:cut]):
         if block.kind == "tool_use" and block.call_id in tail_calls:
             cut = min(cut, index)
+    # Parallel calls are stored interleaved with their results and only the group's first
+    # call carries its provider context and grouping, so the boundary may not split a group.
+    tail_call_ids = {b.call_id for b in blocks[cut:] if b.kind == "tool_use"}
+    for index, block in enumerate(blocks[:cut]):
+        if tail_call_ids.intersection(block.parallel_call_ids):
+            cut = index
+            break
     head = blocks[:cut]
     if not any(b.role == "assistant" or b.is_result for b in head):
         return Compaction(transcript=transcript)
     prompt = (
         "Summarize completed activity for continued work. Preserve verified findings, "
         "paths, changes already made, test outcomes, unresolved questions and next steps. "
-        "Do not claim unverified success. User requests will also be retained verbatim.\n\n"
+        "Do not claim unverified success. User requests will also be retained verbatim. "
+        f"Keep the summary under {COMPACTION_SUMMARY_TOKENS} tokens and end it with the next steps.\n\n"
         + json.dumps([{"role": b.role, "kind": b.kind, "tool": b.tool,
                        "arguments": b.arguments_json, "text": b.text} for b in head],
                      ensure_ascii=False)
     )
     if estimate_tokens(CLIFF_SYSTEM + prompt) + 32 > max_input_tokens:
         return Compaction(transcript=transcript, notices=("history is too large to summarize safely",))
-    completion = summariser.complete(CLIFF_SYSTEM, prompt, max_tokens=COMPACTION_MAX_OUTPUT_TOKENS)
+    completion = summariser.complete(CLIFF_SYSTEM, prompt, max_tokens=SUMMARY_LIMIT_TOKENS)
     if not completion.usable:
         return Compaction(transcript=transcript, usage=completion.usage,
                           notices=(completion.detail or "context summary unavailable",))
-    summary = Block(role="assistant", text=SUMMARY_HEADER + "\n" +
-                    truncate_to_tokens(completion.text.strip(), COMPACTION_MAX_OUTPUT_TOKENS))
-    requests = [b for b in head if b.role == "user" and b.is_prose]
+    summary_text = truncate_to_tokens(completion.text.strip(), SUMMARY_LIMIT_TOKENS)
+    # A note, not a request: the next compaction summarizes it again instead of keeping it.
+    summary = Block(role="user", kind="note", text=SUMMARY_HEADER + "\n" + summary_text)
+    requests = [b for b in head if b.is_request]
     candidate = transcript.with_blocks([*requests, summary, *blocks[cut:]])
     if candidate.tokens >= transcript.tokens:
         return Compaction(transcript=transcript, usage=completion.usage,

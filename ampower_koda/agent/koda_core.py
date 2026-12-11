@@ -73,11 +73,11 @@ from ampower_koda.agent.core import (
 from ampower_koda.agent.core.constants import DEFAULT_ARCHITECT_MODEL
 from ampower_koda.agent.git_ops import get_repo_root, run_git, worktree_signature
 from ampower_koda.agent.core.contracts.escalation import SideUsage
-from ampower_koda.agent.core.elide.compact import SUMMARY_HEADER
 from ampower_koda.agent.core.contracts.model import Completion
 from ampower_koda.agent.core.retrieval.excerpts import excerpt
 from ampower_koda.agent.core.retrieval.query import plain_query
 from ampower_koda.agent.core.tools.catalogue import CATALOGUE
+from ampower_koda.agent.core.tools.run import TOOL_RESULT_CHARS
 
 #: Frappe doctype the graph's request rows live in.
 DOCTYPE_NAME = "Agent Request"
@@ -180,13 +180,7 @@ class LangChainChatModel:
                 options["extra_body"] = {**extra, "session_id": session_id}
         check_active(reserve=MODEL_TIME_RESERVE)
         try:
-            reply = model.invoke(messages, max_tokens=request.max_tokens, **options)
-        except TypeError:
-            # Not every LangChain provider accepts a per-call max_tokens.
-            try:
-                reply = model.invoke(messages, **options)
-            except Exception as error:
-                return self._failed("the model call failed", error)
+            reply = _invoke_capped(model, messages, request.max_tokens, **options)
         except Exception as error:
             return self._failed("the model call failed", error)
 
@@ -328,6 +322,8 @@ class LangChainChatModel:
 
 #: Reasoning that OpenRouter and OpenAI return beside the message, replayed unchanged.
 REASONING_KWARGS = ("reasoning_details", "reasoning")
+#: Gemini's signed reasoning per tool call id. Without it the adapter replays a dummy signature.
+GEMINI_SIGNATURES_KWARG = "__gemini_function_call_thought_signatures__"
 #: Claude returns its reasoning as content blocks of these types, signed; they go back unchanged.
 THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")
 THINKING_BLOCK_KEYS = ("type", "thinking", "signature", "data")
@@ -338,7 +334,7 @@ THINKING_BLOCKS_KEY = "thinking_blocks"
 def _provider_context_json(reply) -> str:
     """The reply's provider reasoning as JSON, for the round's replay; "" when it has none."""
     extra = getattr(reply, "additional_kwargs", None) or {}
-    context = {key: extra[key] for key in REASONING_KWARGS if key in extra}
+    context = {key: extra[key] for key in (*REASONING_KWARGS, GEMINI_SIGNATURES_KWARG) if key in extra}
     thinking_blocks = _thinking_blocks(reply)
     if thinking_blocks:
         context[THINKING_BLOCKS_KEY] = thinking_blocks
@@ -364,7 +360,7 @@ def _round_text(transcript, index: int) -> str:
     previous = transcript.blocks[index - 1]
     if previous.role != "assistant" or not previous.is_prose:
         return ""
-    if previous.text.startswith(SUMMARY_HEADER) or not previous.text.strip():
+    if not previous.text.strip():
         return ""
     return previous.text
 
@@ -511,6 +507,15 @@ def _usage(reply) -> TurnUsage:
     )
 
 
+def _invoke_capped(model, messages, max_tokens: int, **options):
+    """``model.invoke`` with a per-call ``max_tokens``.
+
+    Every client ``graph._get_llm`` builds takes one (GeminiChat renames it), so a TypeError is a
+    bug to surface, never a cue to resend the call with no limit.
+    """
+    return model.invoke(messages, max_tokens=max_tokens, **options)
+
+
 # Seam 2 — the utility model
 
 
@@ -531,7 +536,7 @@ class LangChainUtility:
         check_active(reserve=MODEL_TIME_RESERVE)
         messages = [SystemMessage(content=system), HumanMessage(content=user)]
         try:
-            reply = self.llm.invoke(messages, max_tokens=max_tokens)
+            reply = _invoke_capped(self.llm, messages, max_tokens)
         except Exception as error:
             log_agent_error(
                 "Koda core: utility model",
@@ -598,22 +603,43 @@ class UnderstandingHost:
             return ToolOutcome(text=f"[error: {doctype} schema is not valid JSON — {error}]",
                                ok=False)
 
-        fields = schema.get("fields") or []
-        rows = [
-            " ".join(
+        all_fields = schema.get("fields") or []
+        fields = [
+            schema_field
+            for schema_field in all_fields
+            if schema_field.get("fieldtype") not in agent_tools.LAYOUT_FIELDTYPES
+        ]
+        # Frappe omits a flag that is 0 from the DocType JSON, so a missing key means 0.
+        flags = "  ".join(
+            f"{flag}: {schema.get(flag, 0)}"
+            for flag in ("is_submittable", "istable", "issingle")
+        )
+        header = [
+            f"doctype: {schema.get('name', doctype)}",
+            f"module: {schema.get('module', '?')}  {flags}",
+            f"fields: {len(fields)}",
+        ]
+        database_columns = schema.get("database_columns")
+        if database_columns is not None:
+            header.append(f"database columns: {len(database_columns)}")
+        # Stop below run_tool's generic cap: its cut would drop the closing
+        # "+N more fields" line and misreport how many fields were left out.
+        closing_line_reserve = len("\n… +99999 more fields (truncated)")
+        row_budget = TOOL_RESULT_CHARS - len("\n".join(header)) - closing_line_reserve
+        rows = []
+        rows_length = 0
+        for schema_field in fields[:DOCTYPE_FIELD_ROWS]:
+            row = " ".join(
                 f"{key}={schema_field[key]}"
                 for key in DOCTYPE_FIELD_KEYS
                 if schema_field.get(key) not in (None, "", 0)
             )
-            for schema_field in fields[:DOCTYPE_FIELD_ROWS]
-        ]
-        header = [
-            f"doctype: {schema.get('name', doctype)}",
-            f"module: {schema.get('module', '?')}"
-            f"  is_submittable: {schema.get('is_submittable', 0)}",
-            f"fields: {len(fields)}",
-        ]
-        dropped = max(0, len(fields) - DOCTYPE_FIELD_ROWS)
+            row_length_with_newline = len(row) + 1
+            if rows_length + row_length_with_newline > row_budget:
+                break
+            rows.append(row)
+            rows_length += row_length_with_newline
+        dropped = len(fields) - len(rows)
         if dropped:
             rows.append(f"… +{dropped} more fields (truncated)")
         return ToolOutcome(
@@ -624,6 +650,82 @@ class UnderstandingHost:
 
 
 _SESSIONS_LOCK = threading.Lock()
+
+
+# Providers: default models and API keys
+
+#: The model a request for each provider runs when neither it nor Agent Settings names one.
+#: An unknown provider runs as OpenAI.
+PROVIDER_DEFAULT_MODELS = {
+    "OpenAI": "gpt-6-luna",
+    "Gemini": "gemini-3.8-flash",
+    "Claude": "claude-sonnet-5-5",
+    "OpenRouter": "deepseek/deepseek-v4-flash-0731",
+}
+
+
+def default_model_for(provider: str, settings) -> str:
+    """The model a request for ``provider`` runs when it names none.
+
+    Agent Settings' model when Settings defaults to that provider, else the provider's own default.
+    """
+    settings_provider = settings.default_ai_provider or "OpenAI"
+    if provider == settings_provider and settings.default_ai_model:
+        return settings.default_ai_model
+    return PROVIDER_DEFAULT_MODELS.get(provider, PROVIDER_DEFAULT_MODELS["OpenAI"])
+
+
+@dataclass(frozen=True)
+class ProviderKeySource:
+    """A provider's Agent Settings password field, its label, and the standard environment
+    variable a script outside a site reads instead."""
+
+    field_name: str
+    label: str
+    environment_variable: str
+
+
+#: An unknown provider runs as OpenAI.
+PROVIDER_KEY_SOURCES = {
+    "OpenAI": ProviderKeySource("openai_api_key", "OpenAI API Key", "OPENAI_API_KEY"),
+    "Gemini": ProviderKeySource("google_api_key", "Google API Key", "GOOGLE_API_KEY"),
+    "Claude": ProviderKeySource("anthropic_api_key", "Anthropic API Key", "ANTHROPIC_API_KEY"),
+    "OpenRouter": ProviderKeySource("openrouter_api_key", "OpenRouter API Key", "OPENROUTER_API_KEY"),
+}
+
+
+def provider_key_source(provider: str) -> ProviderKeySource:
+    return PROVIDER_KEY_SOURCES.get(provider, PROVIDER_KEY_SOURCES["OpenAI"])
+
+
+def _site_name() -> str:
+    return str(getattr(getattr(frappe, "local", None), "site", "") or "")
+
+
+def provider_api_key(provider: str, settings=None) -> str:
+    """The provider's API key from Agent Settings, or empty when none is set.
+
+    Pass ``settings`` only for the Agent Settings document being saved: its unsaved key is the
+    one checked. Frappe's ``get_password`` returns a newly typed key and decrypts a saved one.
+    """
+    key_source = provider_key_source(provider)
+    if settings is not None and not settings.get(key_source.field_name):
+        # A key just cleared on the form is still stored until this save removes it.
+        return ""
+    try:
+        if settings is None:
+            settings = frappe.get_single("Agent Settings")
+        api_key = settings.get_password(key_source.field_name, raise_exception=False) or ""
+    except Exception:
+        if _site_name():
+            # A stored key that cannot be decrypted would otherwise read as "not set".
+            log_agent_error(f"Koda: {key_source.label} could not be read")
+            api_key = ""
+        else:
+            # Outside a Frappe site, the standard environment key supports
+            # scripts. A site never borrows another site's process-global key.
+            api_key = os.environ.get(key_source.environment_variable, "")
+    return api_key.strip()
 
 
 # Shared retrieval for a task the user is writing by hand
@@ -640,17 +742,10 @@ def _reranker_for(session: Session, model: str) -> OpenRouterReranker | None:
     config = session.context.config.rerank
     if not config.enabled:
         return None
-    site = str(getattr(getattr(frappe, "local", None), "site", "") or "")
-    try:
-        settings = frappe.get_single("Agent Settings")
-        api_key = settings.get_password("openrouter_api_key") or ""
-    except Exception:
-        # Outside a Frappe site, the standard environment key supports
-        # scripts. A site never borrows another site's process-global key.
-        api_key = "" if site else os.environ.get("OPENROUTER_API_KEY", "")
-    if not api_key.strip():
+    api_key = provider_api_key("OpenRouter")
+    if not api_key:
         return None
-    return _rerank_client(site, api_key.strip(), model, config.timeout_seconds)
+    return _rerank_client(_site_name(), api_key, model, config.timeout_seconds)
 
 
 def _with_reranker(session: Session) -> Session:
@@ -975,14 +1070,22 @@ MODEL_WINDOWS = {
 OPENAI_MODEL_PREFIXES = ("gpt-", "o1", "o3", "o4", "codex")
 
 
+def _is_openrouter_id(model_id: str) -> bool:
+    return "/" in (model_id or "")
+
+
 def _catalog_window(model_id: str) -> int:
-    """The context window OpenRouter's model list states for a direct provider's model, or 0."""
+    """The context window OpenRouter's model list states for the model, or 0."""
     from ampower_koda.agent.reasoning_catalog import model_limits
 
     identifier = (model_id or "").strip()
     lowered = identifier.lower()
-    if lowered.startswith("claude"):
+    if _is_openrouter_id(identifier):
+        provider = "OpenRouter"
+    elif lowered.startswith("claude"):
         provider = "Claude"
+    elif lowered.startswith("gemini"):
+        provider = "Gemini"
     elif lowered.startswith(OPENAI_MODEL_PREFIXES):
         provider = "OpenAI"
     else:

@@ -5,7 +5,7 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
-from ampower_koda.agent import reasoning_catalog
+from ampower_koda.agent import koda_core, reasoning_catalog
 from ampower_koda.agent.errors import log_agent_error
 from ampower_koda.agent.execution_contract import load_plan
 from ampower_koda.agent.plan_contract import PlanValidationError, plan_to_markdown
@@ -28,10 +28,13 @@ class AgentRequest(Document):
         """Populate provider/model defaults from Agent Settings if not already set."""
         try:
             settings = frappe.get_single("Agent Settings")
+            # Neither field has a DocType default (the provider's first option is
+            # blank so Frappe does not default it to OpenAI), so an empty one was not chosen.
             if not self.ai_provider:
                 self.ai_provider = settings.default_ai_provider or "OpenAI"
+            # After the provider: the model default depends on it.
             if not self.ai_model:
-                self.ai_model = settings.default_ai_model or "gpt-6-luna"
+                self.ai_model = koda_core.default_model_for(self.ai_provider, settings)
         except Exception:
             log_agent_error(
                 "Agent Request: defaults from settings",

@@ -53,23 +53,26 @@ from ampower_koda.agent.plan_contract import (
     PlanValidationError,
     apply_plan_patch,
     complete_rename_file_scope,
+    ground_plan_references,
     nearest_paths,
     plan_to_markdown,
     repair_feedback,
     validate_plan,
 )
-from ampower_koda.agent.checks import run_health_checks, run_query_schema_checks, CheckResult, HealthReport
+from ampower_koda.agent.checks import (
+    run_health_checks, run_query_schema_checks, run_wiring_checks, CheckResult, HealthReport,
+)
 from ampower_koda.agent.execution_contract import (
-    completion_report_problem,
+    completion_report_problem, extract_json_object,
     load_plan, read_snapshot, change_evidence, review_decision, completion_report, revision, renamed_sources,
 )
 from ampower_koda.agent.execution_evidence import source_context, SourceMemory
-from ampower_koda.agent.history_prune import describe_call, drop_followups, prune_price, prune_rounds
+from ampower_koda.agent.history_prune import describe_call, prune_price, prune_rounds
 from ampower_koda.agent.prompts import get_review_prompt, get_system_prompt
 
 
 #: The model for a request that names none: the Agent Request form's own default.
-DEFAULT_MODEL = "gpt-6-luna"
+DEFAULT_MODEL = koda_core.PROVIDER_DEFAULT_MODELS["OpenAI"]
 
 # Runaway guards, not work units: a turn ends when the model reports, and the
 # request-wide call budget bounds the whole run.
@@ -124,6 +127,14 @@ TOOL_FAILURE_PREFIXES = (
 )
 #: Tools whose failures say what to fix in the arguments, not a cause in the code.
 CAUSE_GUARD_EXEMPT = {"submit_plan", "explore", "declare_work"}
+#: How the submit_plan rejections that PlanSink gives only once begin: the same call sent again
+#: gets past them, so it is not a blind retry. session.py builds those messages from these.
+FINDINGS_MISSING = "SUBMIT_FAILED: findings are missing."
+COVERAGE_GAPS = "SUBMIT_FAILED: an independent check of the plan against the request found:"
+ONE_TIME_SUBMIT_REJECTIONS = (FINDINGS_MISSING, COVERAGE_GAPS)
+#: Final replies a turn sends back in place per kind: prose where planning needs submit_plan
+#: (per planning phase), and a report that fails ``validate_final`` (per turn).
+MAX_REPLY_NUDGES = 2
 #: How the review notes that mean "carry on", not "fix a finding", begin. session.py keeps those
 #: in the implementation conversation, so the notes are built from these and never retyped.
 CALL_LIMIT_NOTE = "Implementation reached its call limit"
@@ -227,6 +238,8 @@ def _uncalled_whitelisted(app_name: str, baseline: dict, changed_paths: list[str
 # Output is billed as generated, so a high ceiling costs nothing unused.
 MODEL_ROUND_OUTPUT_TOKENS = 32000
 MODEL_FINAL_OUTPUT_TOKENS = 8192
+# A few JSON notes plus low-effort reasoning; the final call's cap, so the reasoning budget below still fits.
+ADVISOR_OUTPUT_TOKENS = MODEL_FINAL_OUTPUT_TOKENS
 # Reasoning budget for ALWAYS_REASONING models: half the smallest per-call cap, so every call keeps room.
 MODEL_REASONING_BUDGET_TOKENS = MODEL_FINAL_OUTPUT_TOKENS // 2
 # OpenRouter families that reason on every call (GLM 4.5+, DeepSeek R1, QwQ, "thinking" variants).
@@ -314,36 +327,6 @@ def _review_recovery_reason(decision: str, notes: str, payload, criteria: list[s
     return "Your verdict was rejected: " + (notes or "invalid format") + (
         f" Expected exactly {len(criteria)} evidence entries, criteria numbered 1..{len(criteria)}."
     )
-
-
-def _extract_review_json(text: str) -> dict | None:
-    """Pull a {"review_passed": ...} object out of the model's response.
-
-    Tries, in order: the whole response as JSON, a ```json fenced block,
-    then the last such object embedded in prose (nested objects included).
-    """
-    candidates = [text.strip()]
-    fence_match = _re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, _re.DOTALL)
-    if fence_match:
-        candidates.append(fence_match.group(1))
-
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(parsed, dict) and "review_passed" in parsed:
-            return parsed
-
-    decoder, found = json.JSONDecoder(), None
-    for match in _re.finditer(r"\{", text):
-        try:
-            parsed, _ = decoder.raw_decode(text, match.start())
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and "review_passed" in parsed:
-            found = parsed
-    return found
 
 
 # LLM factory — supports OpenAI, OpenRouter, Gemini and Claude
@@ -611,7 +594,7 @@ def _side_agent_reasoning_effort(fieldname: str, default: str) -> str:
     return setting if setting in EFFORT_LEVELS else default
 
 
-def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: str = "",
+def _get_llm(provider: str = "OpenAI", model: str = "", session_id: str = "",
              reasoning_effort: str | None = None):
     """Build the chat model for the given provider and model.
 
@@ -620,15 +603,23 @@ def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: s
     that sticky routing. Other providers ignore it.
     """
     provider = (provider or "OpenAI").strip()
-    model = (model or DEFAULT_MODEL).strip()
+    model = (model or koda_core.PROVIDER_DEFAULT_MODELS.get(provider, DEFAULT_MODEL)).strip()
+    # Passed to each client, so no key is put in the process environment.
+    api_key = koda_core.provider_api_key(provider)
     if provider == "Gemini":
         from ampower_koda.agent.gemini_chat import GeminiChat
+        gemini_options = {}
+        # Only Gemini 3 and later take a thinking level; the adapter's levels stop at high.
+        if not reasoning_catalog.is_older_model("Gemini", model):
+            gemini_options["reasoning_effort"] = _effort_for({}, reasoning_effort)
         # Google's retry setting counts attempts, including the initial call.
         # None, not left out: the adapter sends 0.7 for the models it does not know as Gemini 3.
-        return GeminiChat(model=model, temperature=None, timeout=MODEL_TIMEOUT_SECONDS,
-                          max_retries=MODEL_MAX_RETRIES + 1)
+        # An empty key, not None, would stop the adapter falling back to GOOGLE_API_KEY.
+        return GeminiChat(model=model, api_key=api_key or None, temperature=None,
+                          timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES + 1,
+                          **gemini_options)
     if provider == "Claude":
-        return _claude_llm(model, reasoning_effort)
+        return _claude_llm(model, api_key, reasoning_effort)
     catalog_entry = reasoning_catalog.model_reasoning(provider, model)
     # A model no source lists gets no reasoning field: under require_parameters a model no
     # endpoint can reason with fails the call instead of ignoring the field.
@@ -667,7 +658,7 @@ def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: s
             temperature=None,
             timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES,
             base_url=OPENROUTER_BASE_URL,
-            api_key=os.environ.get("OPENROUTER_API_KEY") or "",
+            api_key=api_key,
             extra_body=extra_body,
         )
     if provider not in ("OpenAI", "Gemini", "Claude", "OpenRouter"):
@@ -700,7 +691,7 @@ def _get_llm(provider: str = "OpenAI", model: str = DEFAULT_MODEL, session_id: s
         direct_options["extra_body"] = extra_body
     # No temperature: reasoning models reject anything but their default.
     _, max_output_tokens = reasoning_catalog.model_limits("OpenAI", model)
-    return _OpenAIChat(model=model, use_responses_api=True,
+    return _OpenAIChat(model=model, api_key=api_key, use_responses_api=True,
                        timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES,
                        max_output_limit=max_output_tokens, **direct_options)
 
@@ -726,7 +717,7 @@ CLAUDE_ADAPTIVE_THINKING = {"type": "adaptive", "block_binding": {"prefix_mismat
 CLAUDE_EFFORT_MODEL = _re.compile(r"claude-[a-z]+-(?:4-[6-9]|[5-9])")
 
 
-def _claude_llm(model: str, reasoning_effort: str | None = None):
+def _claude_llm(model: str, api_key: str, reasoning_effort: str | None = None):
     """The Claude chat model, configured from OpenRouter's entry for it.
 
     A model OpenRouter lists with effort levels (Opus and Sonnet 4.6 onward) takes adaptive
@@ -746,11 +737,11 @@ def _claude_llm(model: str, reasoning_effort: str | None = None):
         options["thinking"] = deepcopy(CLAUDE_ADAPTIVE_THINKING)
         options["output_config"] = {"effort": _effort_for(catalog_entry or {}, reasoning_effort)}
         options["betas"] = [CLAUDE_THINKING_BINDING_BETA]
-    # Calls that send no cap of their own (the advisor) get a round's worth, not the library's default.
+    # Calls that send no cap of their own get a round's worth, not the library's default.
     default_cap = MODEL_ROUND_OUTPUT_TOKENS
     if max_output_tokens:
         default_cap = min(default_cap, max_output_tokens)
-    return _ClaudeChat(model=model, max_tokens=default_cap, streaming=True,
+    return _ClaudeChat(model=model, api_key=api_key, max_tokens=default_cap, streaming=True,
                        timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES,
                        max_output_limit=max_output_tokens, **options)
 
@@ -806,6 +797,43 @@ BATCH_EDITS_TEXT = (
 def _failure_target(name: str, arguments: dict) -> str:
     """What a call acts on: its method or path, so varied arguments count together."""
     return f"{name}:{arguments.get('method') or arguments.get('path') or ''}"
+
+
+def _write_target_paths(name: str, arguments: dict) -> list[str]:
+    """The paths a write call may change: both ends of a rename, a copy's destination, else its path."""
+    if name == "rename_file":
+        candidate_paths = [arguments.get("source_path"), arguments.get("destination_path")]
+    elif name == "copy_file":
+        candidate_paths = [arguments.get("destination_path")]
+    elif name in WRITE_TOOLS:
+        candidate_paths = [arguments.get("path")]
+    else:
+        candidate_paths = []
+    return [path for path in candidate_paths if path]
+
+
+def _path_revision(state: dict, path: str) -> str | None:
+    """A path's content revision now; None when the path cannot be resolved or read."""
+    try:
+        return revision(_read_current(state, path))
+    except (OSError, ValueError):
+        return None
+
+
+def _path_revisions(state: dict | None, paths: list[str]) -> dict[str, str | None]:
+    """Each path's content revision now; empty without an app to read from."""
+    if not (state and state.get("target_app_name")):
+        return {}
+    return {path: _path_revision(state, path) for path in paths}
+
+
+def _changed_write_targets(state: dict | None, write_targets: list[str],
+                           revisions_before: dict[str, str | None]) -> list[str]:
+    """The targets whose content changed since ``revisions_before``; all of them when none can be read."""
+    revisions_after = _path_revisions(state, write_targets)
+    if not revisions_after:
+        return list(write_targets)
+    return [path for path in write_targets if revisions_after[path] != revisions_before[path]]
 
 
 #: Parts of an error line that vary between two runs of the same failure.
@@ -930,13 +958,9 @@ def _tool_result_succeeded(result: str) -> bool:
 
 
 def _invoke_limited(model, messages: list, max_tokens: int):
-    """Apply an output ceiling where the provider supports a per-call limit."""
+    """One capped model call (``koda_core._invoke_capped``) inside the request's deadline checks."""
     check_active(reserve=MODEL_TIME_RESERVE)
-    try:
-        result = model.invoke(messages, max_tokens=max_tokens)
-    except TypeError:
-        check_active(reserve=MODEL_TIME_RESERVE)
-        result = model.invoke(messages)
+    result = koda_core._invoke_capped(model, messages, max_tokens)
     check_active()
     return result
 
@@ -1458,7 +1482,8 @@ def _make_tools(app_name: str, read_only: bool = False, *, before=None, file_mov
             if dropped:
                 return (f"WRITE_FAILED: {path} was copied from {reference}; this rewrite no longer calls "
                         + ", ".join(dropped) + ". Keep every server call, its parameters and the states "
-                        "around it (loading, empty, error) when you redesign the page.")
+                        "around it (loading, empty, error) when you redesign the page. If the approved plan "
+                        "removes one of these calls, remove it with edit_file first, then rewrite.")
         return source_feedback(remember(full, agent_tools.write_file(app_name, path, content)), path)
 
     @tool
@@ -1700,7 +1725,7 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
     compacted: list[str] = history.setdefault("compacted", [])  # summary lines for dropped (older) rounds
     followups: list[dict] = history.setdefault("followups", [])  # see _queue_followup
     edited_paths: list[str] = []
-    if state and state.get("execution_tasks"):
+    if state and state.get("target_app_name"):
         source_memory = history.get("source_memory") or SourceMemory(lambda path: _read_current(state, path))
         history["source_memory"] = source_memory
     else:
@@ -1736,6 +1761,11 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
            "instead of resolving it in thought." if require_writes else
            "read or run the one thing your next conclusion needs, or give your answer with what you "
            "already know.")
+    )
+    report_reasks = 0
+    PROSE_NUDGE_TEXT = (
+        "Prose is not a plan. Continue investigating with tools, or call submit_plan with the plan "
+        "and your findings."
     )
 
     cut_off_replies = 0
@@ -2093,16 +2123,32 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
             _queue_directive(history, OVERTHINK_TEXT)
             continue
         if not getattr(response, "tool_calls", None):
+            # A turn that must end on a tool call (stop_when) is not over when the model writes prose.
+            # Counted in the history, so planning's forced submit turn shares the phase's nudges.
+            prose_nudges = int(history.get("prose_nudges", 0))
+            prose_can_be_nudged = (
+                stop_when is not None
+                and round_num + 1 < max_rounds
+                and prose_nudges < MAX_REPLY_NUDGES
+            )
+            if prose_can_be_nudged:
+                prose_nudges += 1
+                history["prose_nudges"] = prose_nudges
+                _publish_agent_log(request_name, "prose_reply_nudged", round=label, attempt=prose_nudges)
+                _queue_followup(history, response_text, PROSE_NUDGE_TEXT)
+                continue
             # No-op claims are assessed by review; never force an unnecessary edit.
             problem = validate_final(response_text) if (validate_final and not last_truncated) else ""
-            if problem and round_num + 1 < max_rounds:
+            if problem and round_num + 1 < max_rounds and report_reasks < MAX_REPLY_NUDGES:
                 # Prose instead of the report while calls remain: the turn is not
                 # over. Say what is missing and keep the tools available, rather
                 # than ending the turn and re-asking with the tools gone.
-                _publish_agent_log(request_name, "report_rejected", round=label, problem=problem[:300])
+                report_reasks += 1
+                _publish_agent_log(request_name, "report_rejected", round=label, problem=problem[:300],
+                                   attempt=report_reasks)
                 _queue_followup(
                     history, response_text,
-                    "REPORT REJECTED: " + problem + " If the task is unfinished, continue with tools; "
+                    "REPORT REJECTED: " + problem + " If your work is unfinished, continue with tools; "
                     "otherwise reply with only the JSON report.",
                 )
                 continue
@@ -2140,8 +2186,12 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
             duplicate_call = prior_round is not None and prior_round in retained_numbers
             # A call that failed is not re-run unchanged until something else succeeds.
             prior_failure = failed_calls.get(call_key)
+            prior_result = str(prior_failure.get("result", "")) if isinstance(prior_failure, dict) else ""
+            # PlanSink gives these rejections once, so the same submit_plan now gets a different answer.
+            resubmit_invited = name == "submit_plan" and prior_result.startswith(ONE_TIME_SUBMIT_REJECTIONS)
             unchanged_failed_call = (
-                isinstance(prior_failure, dict)
+                not resubmit_invited
+                and isinstance(prior_failure, dict)
                 and int(prior_failure.get("generation", -1)) == progress_generation
             )
 
@@ -2151,6 +2201,8 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
             tool_raised = False
             read_by_helper = False  # the model gets the reader's answer, not the source text
             target = _failure_target(name, arguments)
+            write_targets = _write_target_paths(name, arguments)
+            revisions_before = _path_revisions(state, write_targets)
             cause_guarded = name not in WRITE_TOOLS and name not in CAUSE_GUARD_EXEMPT
             known_cause = failure_causes.get(target) if cause_guarded else None
             repeated_cause = (isinstance(known_cause, dict) and known_cause.get("count", 0) >= FAILURE_CAUSE_LIMIT
@@ -2253,19 +2305,21 @@ def _run_tool_calling_loop(llm, tools, system_prompt: str, task_prompt: str,
             if source_memory and name == "read_file" and not duplicate_call and not read_by_helper:
                 source_memory.record(arguments, result, label)
             if name in WRITE_TOOLS:
-                if source_memory:
-                    source_memory.invalidate()
-                # A failed write can still have partially changed the file.
-                seen_calls.clear()
-                seen_results.clear()
+                if tool_invoked:
+                    # Compared on disk, not by the result: a failed write can still have partially changed a file.
+                    changed_targets = _changed_write_targets(state, write_targets, revisions_before)
+                    for changed_path in changed_targets:
+                        if source_memory:
+                            source_memory.invalidate(changed_path)
+                    if changed_targets:
+                        # A search or listing may cover any file, so every earlier result is stale.
+                        seen_calls.clear()
+                        seen_results.clear()
                 if result.startswith(("WRITE_OK:", "EDIT_OK:", "COPY_OK:", "RENAME_OK:", "DELETE_OK:")):
                     round_had_write = True
                     history["write_generation"] = history.get("write_generation", 0) + 1
-                    changed_paths = ([arguments.get("source_path"), arguments.get("destination_path")]
-                                     if name == "rename_file" else
-                                     [arguments.get("destination_path")] if name == "copy_file" else [arguments.get("path")])
-                    for path_arg in changed_paths:
-                        if path_arg and path_arg not in edited_paths:
+                    for path_arg in write_targets:
+                        if path_arg not in edited_paths:
                             edited_paths.append(path_arg)
                 active_journal = checkpoint.journal()
                 if active_journal and tool_invoked:
@@ -2396,8 +2450,20 @@ def _implementation_advisor(state: dict, provider: str, model: str, request_name
     contract = ("## USER REQUEST\n" + str(state.get("user_message") or "")[:3000]
                 + "\n\n## ACCEPTANCE CRITERIA\n" + "\n".join(f"{i}. {c}" for i, c in enumerate(criteria, 1)))
     # Low effort: it reads one round's diff, it does not plan.
-    return Advisor(_get_llm(provider=provider, model=model, session_id=request_name, reasoning_effort="low"),
-                   contract)
+    llm = _get_llm(provider=provider, model=model, session_id=request_name, reasoning_effort="low")
+    rolling_enabled = ENABLE_PROMPT_CACHE and _uses_explicit_prompt_cache(provider, model)
+    cache_markers = {}
+
+    def invoke(messages: list):
+        # Marked like the main loop: fixed boundaries on its system prompt and contract, and, where
+        # the provider takes them, rolling ones on its newest messages, since its conversation only grows.
+        system_message = _build_system_message(provider, messages[0].content, model)
+        contract_message = _build_task_message(provider, messages[1].content, model)
+        marked = rolling_messages([system_message, contract_message, *messages[2:]], cache_markers,
+                                  enabled=rolling_enabled)
+        return _invoke_limited(llm, marked, ADVISOR_OUTPUT_TOKENS)
+
+    return Advisor(invoke, contract)
 
 
 def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool, max_rounds: int = 20,
@@ -2408,7 +2474,8 @@ def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool,
     retained tool rounds of the previous one instead of starting cold.
 
     ``session`` runs the turn as one phase of the request-long conversation, extending one
-    cached prefix. Keys: ``plan_sink``, ``explorer``, ``stop_when``, ``after_round``.
+    cached prefix. Keys: ``plan_sink``, ``explorer``, ``stop_when``, ``after_round``,
+    ``validate_final`` (the final reply's format check; Implementing defaults to the completion report's).
     """
     before = dict(state.get("execution_baseline") or {}) if not read_only_tools else {}
     file_moves = []
@@ -2473,6 +2540,9 @@ def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool,
         shared_context = (_shared_request_context(state)
                           if state.get("execution_tasks") and (session is None or session.get("shared_context"))
                           else "")
+        validate_final = (session or {}).get("validate_final")
+        if validate_final is None and phase == "Implementing":
+            validate_final = completion_report_problem
         content, tool_edited_paths, total_tokens, rounds_used, exhausted = _run_tool_calling_loop(
             llm, tools, system_prompt, prompt,
             request_name=request_name,
@@ -2482,7 +2552,7 @@ def _run_agent_turn(state: dict, phase: str, prompt: str, read_only_tools: bool,
             require_writes=not read_only_tools,
             progress=progress,
             history=history,
-            validate_final=completion_report_problem if phase == "Implementing" else None,
+            validate_final=validate_final,
             shared_context=shared_context,
             cache_phase=phase.lower(),
             advisor=_implementation_advisor(state, provider, model, request_name)
@@ -2669,18 +2739,23 @@ def _plan_coverage_gaps(plan: dict, user_message: str, *, llm, provider: str, bu
     except Exception:  # noqa: BLE001 - a second opinion must never block planning
         log_agent_error("Agent Graph: plan coverage check", frappe.get_traceback())
         return [], budget.get("total_tokens", total_tokens)
-    titles = {_plan_text(task.get("title")): task.get("id", "") for task in plan.get("tasks") or []}
+    tasks = plan.get("tasks") or []
+    task_ids = {str(task.get("id", "")).casefold(): task.get("id", "") for task in tasks}
+    titles = {_plan_text(task.get("title")): task.get("id", "") for task in tasks}
     gaps = []
     for clause in clauses:
         words, problem, task = (str(clause.get(key) or "").strip() for key in ("quote", "problem", "task"))
         quote = _plan_text(words)
         if clause.get("status") == "added":
-            if quote in titles:
-                gaps.append(f"{titles[quote]} \"{words}\" changes what the request does not ask to change: "
+            added_task_id = task_ids.get(task.casefold()) or titles.get(quote)
+            if added_task_id:
+                gaps.append(f"{added_task_id} \"{words}\" changes what the request does not ask to change: "
                             f"{problem} Drop the task and report the defect in risks, or state in assumptions "
                             "why the request needs it.")
             continue
-        if clause.get("status") == "covered" or len(quote) < 8 or quote not in request:
+        # A short single word ("add", "fix") is too common to be a clause; a short phrase is not.
+        trivial_quote = len(quote) < 8 and " " not in quote
+        if clause.get("status") == "covered" or trivial_quote or quote not in request:
             continue
         verb = {"narrowed": "narrows", "missing": "misses",
                 "contradicted": "contradicts"}.get(clause.get("status"), "does not cover")
@@ -2899,9 +2974,11 @@ def prepare_execution_node(state: dict) -> dict:
 
 #: The only edits an amendment may make: extend file/context scope, or turn MODIFY into CREATE.
 AMENDMENT_OPS = frozenset({"add_file", "add_context_ref", "set_action"})
-#: A validation repair may also withdraw a reference; the approved ones are checked afterwards.
-AMENDMENT_REPAIR_OPS = AMENDMENT_OPS | {"remove_context_ref"}
+#: A validation repair may also withdraw a file or reference; the approved ones are checked afterwards.
+AMENDMENT_REPAIR_OPS = AMENDMENT_OPS | {"remove_file", "remove_context_ref"}
 AMENDMENT_SCOPE_ONLY = "An amendment may only extend required file/context scope."
+AMENDMENT_PATH_HINT = ("A mistyped path this amendment added can be withdrawn with remove_file (a task's files) "
+                       "or remove_context_ref (its context references).")
 
 
 def _amendment_ops_only(parsed: dict, allowed=AMENDMENT_OPS) -> bool:
@@ -2919,6 +2996,11 @@ def _amendment_keeps_approved(tasks: list[dict], new_tasks: list[dict]) -> bool:
     return (len(tasks) == len(new_tasks) and all(
         kept(old) == kept(new) and set(old["files"]) <= set(new["files"]) and refs(old) <= refs(new)
         for old, new in zip(tasks, new_tasks)))
+
+
+def _task_paths(task: dict) -> list[str]:
+    """A task's files and context-ref paths."""
+    return [*task.get("files", []), *(ref.get("path", "") for ref in task.get("context_refs", []))]
 
 
 def _amend_plan_for_blocker(state: dict, completion: dict) -> tuple[dict | None, str]:
@@ -2963,8 +3045,7 @@ def _amend_plan_for_blocker(state: dict, completion: dict) -> tuple[dict | None,
         # with a space inside still surfaces through the approved-files list.
         mentioned = _re.findall(r"[\w./-]+/[\w.-]+\.[A-Za-z0-9]{1,6}", blocker)
         lookups = []
-        planned = [p for task in tasks for p in [*task.get("files", []),
-                                                  *(ref.get("path", "") for ref in task.get("context_refs", []))]]
+        planned = [path for task in tasks for path in _task_paths(task)]
         for path in dict.fromkeys([*mentioned, *planned]):
             path = path.strip().lstrip("/")
             if not path:
@@ -3012,9 +3093,17 @@ def _amend_plan_for_blocker(state: dict, completion: dict) -> tuple[dict | None,
                 "Planner returned no applicable edits" + (": " + "; ".join(result.rejected) if result.rejected else "") + ".")
         # An amended plan that fails validation is sent back with the exact
         # issues, the same way plan repair works, instead of being discarded.
+        # Paths the amendment adds are grounded like a planned plan's; the approved ones pass as they are.
+        approved_paths = frozenset(path for task in plan.get("tasks") or [] for path in _task_paths(task))
         for repair in range(PLAN_PATCH_ROUNDS + 1):
             try:
                 amended = validate_plan(result.plan)
+                try:
+                    amended = ground_plan_references(amended, lambda path: _app_file_exists(app_name, path),
+                                                     app_name=app_name, suggest=candidates_for,
+                                                     accepted=approved_paths)
+                except PlanValidationError as path_error:
+                    raise PlanValidationError([*path_error.issues, AMENDMENT_PATH_HINT]) from path_error
                 break
             except PlanValidationError as exc:
                 if repair >= PLAN_PATCH_ROUNDS:
@@ -3167,6 +3256,35 @@ def _review_paths(state: dict, task_paths) -> list[str]:
     return list(dict.fromkeys(task_paths if task_paths is not None else state.get("prior_changed_paths") or []))
 
 
+def _changed_module_prefixes(app_name: str, changed_paths: list[str]) -> set[str]:
+    """The dotted module names of the changed Python files, in app-root and nested-package spelling."""
+    prefixes = set()
+    for path in changed_paths:
+        normalized = path.replace("\\", "/")
+        if not normalized.endswith(".py"):
+            continue
+        module = normalized[:-3].replace("/", ".")
+        prefixes.add(f"{app_name}.{module}")
+        if module.startswith(app_name + "."):
+            prefixes.add(module)
+    return prefixes
+
+
+def _calls_changed_module(result_name: str, prefixes: set[str]) -> bool:
+    """Whether a wiring result ("wiring:path -> dotted.method") calls a method of a changed module."""
+    _, arrow, method = result_name.partition(" -> ")
+    if not arrow:
+        return False
+    return any(method.startswith(prefix + ".") for prefix in prefixes)
+
+
+def _neighbor_wiring_results(app_name: str, neighbor_paths: list[str], changed_paths: list[str]) -> list[CheckResult]:
+    """The wiring results of unchanged neighbors that call into a module this run changed."""
+    prefixes = _changed_module_prefixes(app_name, changed_paths)
+    report = run_wiring_checks(app_name, neighbor_paths)
+    return [result for result in report.results if _calls_changed_module(result.name, prefixes)]
+
+
 def _integration_neighbor_paths(state: dict, paths: list[str], changed_paths: list[str]) -> list[str]:
     """Add unchanged JS callers of changed Python endpoint modules.
 
@@ -3177,15 +3295,7 @@ def _integration_neighbor_paths(state: dict, paths: list[str], changed_paths: li
     missing inner package segment is itself a common Frappe wiring defect.
     """
     app_name = state.get("target_app_name", "")
-    prefixes = set()
-    for path in changed_paths:
-        normalized = path.replace("\\", "/")
-        if not normalized.endswith(".py"):
-            continue
-        module = normalized[:-3].replace("/", ".")
-        prefixes.add(f"{app_name}.{module}")
-        if module.startswith(app_name + "."):
-            prefixes.add(module)
+    prefixes = _changed_module_prefixes(app_name, changed_paths)
     if not prefixes:
         return list(dict.fromkeys(paths))
     root = frappe.get_app_path(app_name)
@@ -3340,8 +3450,8 @@ def review_node(state: dict) -> dict:
     baseline = _without_redacted(state, state.get("execution_baseline") or {})
     changes, diff = change_evidence(baseline, lambda p: _read_current(state, p))
     changed_paths = [e["path"] for e in changes]
-    paths = _integration_neighbor_paths(
-        state, list(dict.fromkeys(_review_paths(state, allowed) + changed_paths)), changed_paths)
+    own_paths = list(dict.fromkeys(_review_paths(state, allowed) + changed_paths))
+    paths = _integration_neighbor_paths(state, own_paths, changed_paths)
     reviewed_content = {p: _read_current(state, p) for p in paths}
     moved = renamed_sources(state.get("file_moves") or [], lambda p: _read_current(state, p))
     deletions = _approved_deletions(state)
@@ -3352,7 +3462,11 @@ def review_node(state: dict) -> dict:
     check_paths = [p for p in paths if p not in moved and p not in deletions
                    and reviewed_content.get(p) is not None
                    and not (p in prior_deleted and reviewed_content.get(p) is None)]
-    health = run_health_checks(state["target_app_name"], [{"path": p} for p in check_paths])
+    own_check_paths = [path for path in check_paths if path in own_paths]
+    neighbor_check_paths = [path for path in check_paths if path not in own_paths]
+    health = run_health_checks(state["target_app_name"], [{"path": path} for path in own_check_paths])
+    # An unchanged neighbor's other defects predate this run, so only its calls into changed modules count.
+    health.results.extend(_neighbor_wiring_results(state["target_app_name"], neighbor_check_paths, changed_paths))
     health.results.extend(
         CheckResult(f"exists:{p}", False, "A file this task changed is missing")
         for p in changed_paths
@@ -3565,8 +3679,7 @@ def review_node(state: dict) -> dict:
             # against the old revision, may run again.
             for key in ("seen_calls", "seen_results", "failed_calls", "failure_causes"):
                 history.setdefault(key, {}).clear()
-            # Each recheck restates the prior finding and the full current delta.
-            drop_followups(history, "review_recheck")
+            # Earlier rechecks stay: removing them would rewrite the history and lose the prompt cache.
             _queue_followup(
                 history,
                 str(history.get("last_verdict") or state.get("review_notes") or ""),
@@ -3579,6 +3692,34 @@ def review_node(state: dict) -> dict:
         history["reviewed_content"] = dict(reviewed_content)
         decision, notes = "invalid", ""
         prior_unmet = set()
+
+        def unresolved_findings_problem(verdict: dict) -> str:
+            """Why a verdict that flips an earlier unmet criterion to satisfied lacks its resolution, or ""."""
+            if not prior_unmet:
+                return ""
+            now_satisfied = {e["criterion"] for e in verdict["evidence"] if e["status"] == "satisfied"}
+            resolved = verdict.get("resolved_findings", [])
+            valid_resolutions = isinstance(resolved, list) and all(
+                isinstance(item, dict) and type(item.get("criterion")) is int
+                and isinstance(item.get("explanation"), str) and item["explanation"].strip()
+                for item in resolved
+            )
+            resolved_ids = {item["criterion"] for item in resolved} if valid_resolutions else set()
+            unresolved = sorted((prior_unmet & now_satisfied) - resolved_ids)
+            if not unresolved:
+                return ""
+            return ("Earlier unmet criteria " + ", ".join(str(number) for number in unresolved)
+                    + " are now satisfied without resolution evidence: add resolved_findings "
+                    '[{"criterion": N, "explanation": "current source evidence resolving it"}] for each.')
+
+        def review_format_problem(text: str) -> str:
+            """Why a final reply is no well-formed verdict; missing evidence is left to the recovery pass."""
+            verdict = extract_json_object(text, "review_passed")
+            verdict_decision, verdict_notes = review_decision(verdict, criteria)
+            if verdict_decision == "invalid":
+                return _review_recovery_reason(verdict_decision, verdict_notes, verdict, criteria)
+            return unresolved_findings_problem(verdict)
+
         # The recovery pass continues the first pass's retained tool rounds, so
         # its smaller round budget is spent on reads that have not happened yet.
         output = ""
@@ -3590,7 +3731,8 @@ def review_node(state: dict) -> dict:
                 # The same catalogue as planning and implementation, so the review
                 # reuses the cached tools+system prefix; submit_plan and explore refuse here.
                 session={"plan_sink": None, "explorer": None, "shared_context": True,
-                         "skill_declarer": skill_declarer(state, "review")},
+                         "skill_declarer": skill_declarer(state, "review"),
+                         "validate_final": review_format_problem},
             )
             updates.update(turn_updates)
             updates.pop("_write_baseline", None)
@@ -3604,19 +3746,13 @@ def review_node(state: dict) -> dict:
             turn_error = updates.pop("error", None)
             steps = updates.get("intermediate_steps") or []
             output = steps[-1].get("output", "") if steps else ""
-            payload = _extract_review_json(output)
+            payload = extract_json_object(output, "review_passed")
             decision, notes = review_decision(payload, criteria)
-            if prior_unmet and decision != "invalid":
-                now_satisfied = {e["criterion"] for e in payload["evidence"] if e["status"] == "satisfied"}
-                resolved = payload.get("resolved_findings", [])
-                valid_resolutions = isinstance(resolved, list) and all(
-                    isinstance(item, dict) and type(item.get("criterion")) is int
-                    and isinstance(item.get("explanation"), str) and item["explanation"].strip()
-                    for item in resolved
-                )
-                resolved_ids = {item["criterion"] for item in resolved} if valid_resolutions else set()
-                if (prior_unmet & now_satisfied) - resolved_ids:
-                    decision, notes = "invalid", "Invalid review result: earlier concrete findings need explicit resolution evidence."
+            # The verdict was already re-asked on this rule; one that still breaks it is invalid.
+            unresolved = unresolved_findings_problem(payload) if decision != "invalid" else ""
+            if unresolved:
+                decision = "invalid"
+                notes = "Invalid review result: " + unresolved
             if updates.get("turn_exhausted") and not turn_error and decision in {"pass", "repair"}:
                 # The forced no-tools final call still produced a complete,
                 # well-formed verdict. Reaching the round cap is not a reason

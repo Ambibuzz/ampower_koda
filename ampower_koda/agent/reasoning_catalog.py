@@ -17,8 +17,9 @@ import requests
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 OPENAI_MODEL_PAGE_URL = "https://developers.openai.com/api/docs/models/{}.md"
-# Renamed when entries gain a field (v2: limits, v3: prices), so a copy cached without it is refetched.
-OPENROUTER_CACHE_KEY = "koda:openrouter_model_reasoning:v3"
+# Renamed when entries gain a field (v2: limits, v3: prices, v4: provider context), so a copy
+# cached without it is refetched.
+OPENROUTER_CACHE_KEY = "koda:openrouter_model_reasoning:v4"
 OPENAI_PAGE_CACHE_KEY_PREFIX = "koda:openai_model_page:"
 OPENROUTER_REFRESH_LOCK_KEY = "koda:openrouter_model_reasoning_lock"
 FETCH_TIMEOUT_SECONDS = 10
@@ -75,20 +76,37 @@ def model_reasoning(provider: str, model: str) -> dict | None:
 
 
 def model_limits(provider: str, model: str) -> tuple[int, int]:
-    """``(context_window, max_output_tokens)`` of a direct provider's model; 0 for whatever is not known.
+    """``(context_window, max_output_tokens)`` of a model; 0 for whatever is not known.
 
-    OpenRouter carries the same OpenAI and Anthropic models under ``openai/`` and ``anthropic/``,
-    with the limits their makers publish.
+    OpenRouter carries the same OpenAI, Anthropic and Gemini models under ``openai/``,
+    ``anthropic/`` and ``google/``, with the limits their makers publish. A model reached through OpenRouter gets the smaller of
+    its own window and its top provider's, as that provider may serve less than the model takes.
     """
     name = model.strip().lower()
     entry = None
-    if provider == "Claude":
+    if provider == "OpenRouter":
+        entry = _openrouter_entry(name)
+    elif provider == "Claude":
         entry = _openrouter_entry(claude_openrouter_id(name))
     elif provider == "OpenAI":
         entry = _openai_on_openrouter(name)
+    elif provider == "Gemini":
+        entry = _gemini_on_openrouter(name)
     if entry is None:
         return 0, 0
-    return int(entry.get("context") or 0), int(entry.get("max_output") or 0)
+    if provider == "OpenRouter":
+        context_window = _routed_context_window(entry)
+    else:
+        context_window = int(entry.get("context") or 0)
+    return context_window, int(entry.get("max_output") or 0)
+
+
+def _routed_context_window(entry: dict) -> int:
+    """The smaller of the model's and its top provider's windows, ignoring one that is not listed."""
+    model_window = entry.get("context") or 0
+    provider_window = entry.get("provider_context") or 0
+    listed_windows = [window for window in (model_window, provider_window) if window]
+    return min(listed_windows, default=0)
 
 
 def model_price_tiers(model: str) -> list:
@@ -207,9 +225,9 @@ def _fetch_openrouter_models() -> dict:
     """Model id -> its entry; {} when the list cannot be read or comes back empty.
 
     Every entry has ``reasons``, ``tools`` (whether it takes tool calls, for the model picker),
-    ``created`` (unix seconds, 0 when missing), ``context`` and ``max_output`` (tokens, 0 when
-    missing) and ``price_tiers`` ([] when missing); a reasoning model's also has
-    ``supported_efforts``.
+    ``created`` (unix seconds, 0 when missing), ``context``, ``provider_context`` (the top
+    provider's window) and ``max_output`` (tokens, 0 when missing) and ``price_tiers`` ([] when
+    missing); a reasoning model's also has ``supported_efforts``.
     """
     try:
         response = requests.get(OPENROUTER_MODELS_URL, timeout=FETCH_TIMEOUT_SECONDS)
@@ -234,6 +252,7 @@ def _fetch_openrouter_models() -> dict:
         if not isinstance(top_provider, dict):
             top_provider = {}
         limits = {"context": _whole_number(row.get("context_length")),
+                  "provider_context": _whole_number(top_provider.get("context_length")),
                   "max_output": _whole_number(top_provider.get("max_completion_tokens")),
                   "price_tiers": _price_tiers(row.get("pricing"))}
         if "reasoning" not in supported_parameters:

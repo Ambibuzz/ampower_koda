@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+from collections import Counter
 from pathlib import Path
 
 import frappe
@@ -106,17 +108,34 @@ def load(request_name: str, kind: str = IMPLEMENTATION) -> dict:
 #: Submits whose independent coverage check may fail before the plan is accepted without it.
 MAX_COVERAGE_FAILURES = 2
 
+REVISION_FINDINGS_HEADING = "\n\n## Revision findings (supersede the above where they differ)\n"
+
+
+def _merged_findings(prior: str, revision: str) -> str:
+    """The original findings, which approval would otherwise lose, and the latest revision's.
+
+    An earlier revision's section is replaced, so feedback rounds do not grow the findings.
+    """
+    if not prior:
+        return revision
+    if not revision:
+        return prior
+    original = prior.split(REVISION_FINDINGS_HEADING, 1)[0]
+    return original + REVISION_FINDINGS_HEADING + revision
+
 
 class PlanSink:
     """What ``submit_plan`` does during investigation: validate, check, accept."""
 
-    def __init__(self, state: dict, coverage=None):
+    def __init__(self, state: dict, coverage=None, prior_findings: str = ""):
         self.state = state
         self.coverage = coverage
+        self.prior_findings = str(prior_findings or "").strip()
         self.checked = False
         self.failures = 0
         self.plan = None
         self.findings = ""
+        self.findings_returned = False
 
     def accept(self, plan, findings: str) -> str:
         raw = plan
@@ -131,9 +150,22 @@ class PlanSink:
             app_name = self.state.get("target_app_name")
             if app_name:
                 plan = ground_plan_references(plan, lambda path: graph._app_file_exists(app_name, path),
-                                              app_name=app_name)
+                                              app_name=app_name, suggest=graph._plan_path_candidates(app_name))
         except PlanValidationError as error:
             return "SUBMIT_FAILED: fix these and submit again:\n- " + "\n- ".join(error.issues)
+        findings_text = str(findings or "").strip()
+        # At approval the raw reads are removed and only the plan and findings remain. A revision
+        # keeps the earlier findings, so it may add nothing of its own.
+        findings_missing = not findings_text and not self.prior_findings
+        # Sent back only once: PLAN_SUBMIT_ROUNDS is small, and repeated rejection could end
+        # planning without any plan. The loop lets the same call through after this rejection.
+        if findings_missing and not self.findings_returned:
+            self.findings_returned = True
+            return (graph.FINDINGS_MISSING + " At approval your raw reads are "
+                    "removed and only the plan and findings remain, so put in the findings, as path:line "
+                    "evidence: current behavior, exact field and column names, verified example records "
+                    "and values, the reference contract (KEEP/CHANGE) or inventory where one applies, "
+                    "and what you could not verify. Submit again with the same plan.")
         if self.coverage is not None and not self.checked:
             # Checked once; the checker sees only the request and the plan. Marked only once it
             # answers: a checker that raised runs again on the next submit, and one that keeps
@@ -148,18 +180,29 @@ class PlanSink:
                 gaps = []
             self.checked = True
             if gaps:
-                return ("SUBMIT_FAILED: an independent check of the plan against the request found:\n- "
+                return (graph.COVERAGE_GAPS + "\n- "
                         + "\n- ".join(gaps)
                         + "\nThe checker saw only the request and the plan, not the code. Revise the plan where "
                         "it drops what the user asked for; where it already delivers it (for example through "
                         "a control kept from the reference), say so in assumptions and submit it unchanged.")
-        self.plan, self.findings = plan, str(findings or "").strip()
+        self.plan = plan
+        self.findings = _merged_findings(self.prior_findings, findings_text)
         return f"PLAN_ACCEPTED: {len(plan['tasks'])} task(s) sent to the user for approval. Stop here."
 
 
 def _explorer(state: dict, llm, provider: str, request_name: str):
     """``explore(question)``: the retrieval core as a sub-agent that returns findings only."""
     app_name = state.get("target_app_name", "")
+    built_utility_models = []
+
+    def utility_model():
+        # Built on the first explore call, since most turns never make one.
+        if not built_utility_models:
+            # It only writes short compaction summaries: low effort, like the other helper calls.
+            model = graph._get_llm(provider=provider, model=state.get("ai_model", graph.DEFAULT_MODEL),
+                                   session_id=request_name, reasoning_effort="low")
+            built_utility_models.append(model)
+        return built_utility_models[0]
 
     def explore(question: str) -> str:
         question = str(question or "").strip()
@@ -172,7 +215,7 @@ def _explorer(state: dict, llm, provider: str, request_name: str):
                 question=get_explore_prompt(question, request_name=request_name) + graph.CORE_TOOL_NOTE,
                 app_name=app_name, llm=llm, provider=provider, request_name=request_name,
                 system_prompt=get_explore_system_prompt(app_name or "target_app"),
-                retrieval_query=question, utility_llm=llm, spent=spent, rerank=False,
+                retrieval_query=question, utility_llm=utility_model(), spent=spent, rerank=False,
             )
         except Exception:  # noqa: BLE001 - a helper failure is a tool result, not a failed request
             log_agent_error("Koda session: explore", frappe.get_traceback())
@@ -229,7 +272,8 @@ def plan_node(state: dict) -> dict:
                       if current and current != history.get("proposed_plan") else "")
             graph._queue_directive(history, get_plan_feedback_prompt(feedback, edited))
         # The user's answer outranks a second opinion on the request's words.
-        sink = PlanSink(state, None if feedback else coverage)
+        prior_findings = state.get("understanding_summary", "") if feedback else ""
+        sink = PlanSink(state, None if feedback else coverage, prior_findings=prior_findings)
         prompt = history["task_prompt"]
         session = {"plan_sink": sink, "explorer": _explorer(state, llm, provider, request_name),
                    "skill_declarer": graph.skill_declarer(state, "plan"),
@@ -362,17 +406,28 @@ def _findings_first(baseline: dict, notes: str) -> dict:
     """The baseline with the files the findings name first, so the evidence budget goes to them.
 
     Files named on a P0/P1 line or a failed check come before files named only as evidence for
-    criteria that passed.
+    criteria that passed. A bare file name counts only when no other baseline file shares it.
     """
-    def names(path, text):
-        return bool(path) and (path in text or path.rsplit("/", 1)[-1] in text)
+    basename_counts = Counter(path.rsplit("/", 1)[-1] for path in baseline if path)
+
+    def is_named_in(path, text):
+        if not path:
+            return False
+        if path in text:
+            return True
+        basename = path.rsplit("/", 1)[-1]
+        if basename_counts[basename] != 1:
+            return False
+        # Not the tail of a longer path or name: "tests/api.py" must not name "api.py".
+        standalone_basename = re.compile(r"(?<![\w./-])" + re.escape(basename) + r"\b")
+        return bool(standalone_basename.search(text))
 
     severe = _severe_text(notes)
     if severe is None:
         severe = "\n".join(line for line in notes.splitlines() if "P0" in line or "P1" in line)
     severe += "\n" + _check_failures(notes)
-    ranked = ([path for path in baseline if names(path, severe)]
-              + [path for path in baseline if names(path, notes) and not names(path, severe)])
+    ranked = ([path for path in baseline if is_named_in(path, severe)]
+              + [path for path in baseline if is_named_in(path, notes) and not is_named_in(path, severe)])
     return {**{path: baseline[path] for path in ranked},
             **{path: content for path, content in baseline.items() if path not in ranked}}
 
@@ -538,10 +593,11 @@ def implement_node(state: dict) -> dict:
     elif state.get("review_notes"):
         graph._queue_followup(history, json.dumps(state.get("task_completion") or {}, ensure_ascii=False),
                               _repair_directive(state, history), kind="repair")
+    resumed_changes = None
     if state.get("resuming"):
         # The interrupted pass may have written more than its saved conversation shows.
-        _, applied = graph.change_evidence(graph._without_redacted(state, baseline),
-                                           lambda p: graph._read_current(state, p), limit=12000)
+        resumed_changes, applied = graph.change_evidence(graph._without_redacted(state, baseline),
+                                                         lambda p: graph._read_current(state, p), limit=12000)
         graph._queue_directive(history, "## RESUMED AFTER AN INTERRUPTION\nThese changes are on disk now; "
                                         "continue from them:\n" + (applied or "(no changes yet)"))
 
@@ -569,7 +625,14 @@ def implement_node(state: dict) -> dict:
             work.unlink(missing_ok=True)
         else:
             work.write_bytes(prior)
+        # A resumed run may have written files before this stop; the checkpointed edits_made predates them.
+        # A stopped turn made no call, so the resume's comparison above is still current.
+        edits_made = resumed_changes
+        if edits_made is None:
+            edits_made, _ = graph.change_evidence(graph._without_redacted(state, baseline),
+                                                  lambda path: graph._read_current(state, path))
         return {"review_stopped": updates["review_stopped"],
+                "edits_made": edits_made,
                 "stage_log": graph._log_stage({**state, "stage_log": logs}, "Implementing", "stopped",
                                               updates["review_stopped"][:200])}
     save(request_name, history, kind)

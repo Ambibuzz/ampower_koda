@@ -26,13 +26,6 @@ var PROVIDER_MODELS = {
     ]
 };
 
-var DEFAULT_MODELS = {
-    'OpenAI': 'gpt-6-luna',
-    'Gemini': 'gemini-3.8-flash',
-    'Claude': 'claude-sonnet-5-5',
-    'OpenRouter': 'deepseek/deepseek-v4-flash-0731'
-};
-
 var REQUEST_TYPE_HELP = {
     'Bug Fix': '<b>Highlights:</b> Fix a specific failure (validation error, broken API, JS error, wrong query).',
     'Reports & analytics': '<b>Highlights:</b> Create or modify Script Reports, filters, columns, or analytics.',
@@ -88,7 +81,11 @@ frappe.ui.form.on('Agent Request', {
         // The one place a reset is correct: the user changed provider, so a
         // model belonging to the old one is genuinely no longer valid.
         set_model_options_for_provider(frm, true);
-        frm.set_value('ai_model', default_model_for(frm, frm.doc.ai_provider));
+        // Empty until onload's get_model_defaults returns; the server fills a blank model on insert.
+        var default_model = default_model_for(frm, frm.doc.ai_provider);
+        if (default_model) {
+            frm.set_value('ai_model', default_model);
+        }
     },
 
     before_save: function (frm) {
@@ -100,22 +97,46 @@ frappe.ui.form.on('Agent Request', {
     onload: function (frm) {
         // Settings' default model is not in the static catalogue below; fetch it
         // so it is offered here and becomes the default for a new request.
-        frappe.call({ method: 'ampower_koda.agent.api.get_model_defaults', callback: function (r) {
-            frm._settings_defaults = r.message || {};
-            if (frm.is_new()) {
-                load_user_defaults(frm);
+        frappe.call({
+            method: 'ampower_koda.agent.api.get_model_defaults',
+            callback: function (r) {
+                frm._settings_defaults = r.message || {};
+                fill_new_request_defaults(frm);
+            },
+            // Both fields are required, so a new form left blank here could not be saved.
+            error: function () {
+                frm._settings_defaults = {};
+                fill_new_request_defaults(frm);
             }
-            set_model_options_for_provider(frm, false);
-        } });
+        });
         update_request_type_help(frm);
     }
 });
 
+function fill_new_request_defaults(frm) {
+    if (frm.is_new()) {
+        // First, so the user's saved provider wins over the Settings one.
+        load_user_defaults(frm);
+        // Provider and model have no DocType default; the server fills them only on insert.
+        if (!frm.doc.ai_provider) {
+            frm.set_value('ai_provider', frm._settings_defaults.provider || 'OpenAI');
+        }
+        if (!frm.doc.ai_model) {
+            var catalogue_models = PROVIDER_MODELS[frm.doc.ai_provider] || PROVIDER_MODELS['OpenAI'];
+            var model = default_model_for(frm, frm.doc.ai_provider) || catalogue_models[0].value;
+            frm.set_value('ai_model', model);
+        }
+    }
+    set_model_options_for_provider(frm, false);
+}
+
+// Mirrors koda_core.default_model_for; the per-provider defaults come from the server.
 function default_model_for(frm, provider) {
     provider = provider || 'OpenAI';
     var settings = frm._settings_defaults || {};
     if (settings.model && settings.provider === provider) return settings.model;
-    return DEFAULT_MODELS[provider] || DEFAULT_MODELS['OpenAI'];
+    var provider_defaults = settings.provider_defaults || {};
+    return provider_defaults[provider] || provider_defaults['OpenAI'] || '';
 }
 
 // ---------------------------------------------------------------------------

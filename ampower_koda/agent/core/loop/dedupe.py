@@ -6,22 +6,6 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-REPLAYABLE: frozenset[str] = frozenset(
-    {
-        "search",
-        "grep",
-        "glob",
-        "outline",
-        "symbols",
-        "refs",
-        "read",
-        "definition",
-        "explore",
-        "ast_search",
-    }
-)
-
-
 RESULT_FINGERPRINT_MIN_CHARS = 400
 
 
@@ -103,6 +87,6 @@ class Memo:
             self.results[text] = index
 
     def clear(self) -> None:
-        """Both nets, entirely. Called after any non-replayable call."""
+        """Both nets, entirely. Called when history loses evidence, so it can be re-read."""
         self.calls.clear()
         self.results.clear()

@@ -2,6 +2,7 @@
 
 import difflib
 import hashlib
+import io
 import json
 from pathlib import Path
 
@@ -35,9 +36,50 @@ def revision(content: str | None) -> str:
     ).hexdigest()
 
 
+def file_lines(content: str, keepends: bool = False) -> list[str]:
+    """Lines split where read_file splits them: at \\n, \\r\\n and \\r only.
+
+    str.splitlines also splits on \\f, \\v, \\x85, \\u2028 and \\u2029, so its line
+    numbers would disagree with the ones read_file shows and accepts.
+    """
+    lines = io.StringIO(content, newline="").readlines()
+    if keepends:
+        return lines
+    return [line.rstrip("\r\n") for line in lines]
+
+
+def _diff_marker(shown: int, total: int) -> str:
+    return f"[Diff truncated after diff line {shown} of {total}; read the current file with tools.]\n"
+
+
+def _head(lines: list[str], budget: int, marker) -> str:
+    """The leading lines that fit the budget with ``marker(shown, total)``, cut on a line boundary.
+
+    "" when not even one line fits.
+    """
+    total = len(lines)
+    # The marker for all lines shown is the longest, so whichever marker is used fits.
+    line_budget = budget - len(marker(total, total))
+    head_lines = []
+    used = 0
+    for line in lines:
+        if used + len(line) > line_budget:
+            break
+        head_lines.append(line)
+        used += len(line)
+    if not head_lines:
+        return ""
+    return "".join(head_lines) + marker(len(head_lines), total)
+
+
 def change_evidence(before: dict, read_current, *, limit: int = 20000) -> tuple[list, str]:
-    """Compare real file content, including new/empty files and reverted edits."""
-    changes, blocks = [], []
+    """Compare real file content, including new/empty files and reverted edits.
+
+    Headers and markers count against ``limit``; once it is spent, each changed file
+    still gets its header.
+    """
+    changes = []
+    blocks = []
     remaining = limit
     for path, original in before.items():
         current = read_current(path)
@@ -49,29 +91,36 @@ def change_evidence(before: dict, read_current, *, limit: int = 20000) -> tuple[
         }
         changes.append(change)
         header = f"\n### {path} ({change['summary']})\nSHA256 {change['before']} -> {change['after']}\n"
+        # Every file keeps its manifest entry even when the budget runs out.
+        remaining = max(remaining - len(header), 0)
         if original is None and current is not None:
             # A new file whole, numbered so findings can cite path:line without reading it again.
-            lines = current.splitlines()
-            numbered = "".join(f"{n:>5} | {line}\n" for n, line in enumerate(lines, 1))
-            if len(numbered) > remaining:
-                # A slice would be read again in full anyway; leave the budget to the files after it.
-                blocks.append(header + f"[New file, {len(lines)} lines, too large for this block: read it "
-                                       "with read_file.]\n")
+            numbered_lines = [f"{number:>5} | {line}\n" for number, line in enumerate(file_lines(current), 1)]
+            numbered = "".join(numbered_lines)
+            if len(numbered) <= remaining:
+                remaining -= len(numbered)
+                blocks.append(header + numbered)
                 continue
-            remaining -= len(numbered)
-            blocks.append(header + numbered)
+            # A slice would be read again in full anyway; leave the budget to the files after it.
+            stub = f"[New file, {len(numbered_lines)} lines, too large for this block: read it with read_file.]\n"
+            remaining -= len(stub)
+            blocks.append(header + stub)
             continue
-        diff = "".join(difflib.unified_diff(
-            (original or "").splitlines(keepends=True),
-            (current or "").splitlines(keepends=True),
+        diff_lines = list(difflib.unified_diff(
+            file_lines(original or "", keepends=True),
+            file_lines(current or "", keepends=True),
             fromfile=f"a/{path}", tofile=f"b/{path}",
         ))
-        # Every file keeps its manifest entry even when the diff budget runs out.
-        portion = diff[:max(remaining, 0)]
+        diff = "".join(diff_lines)
+        if len(diff) <= remaining:
+            remaining -= len(diff)
+            blocks.append(header + diff)
+            continue
+        portion = _head(diff_lines, remaining, _diff_marker)
+        if not portion:
+            portion = _diff_marker(0, len(diff_lines))
         remaining -= len(portion)
-        blocks.append(header + portion + (
-            "\n[Diff truncated; read the current file with tools.]\n" if len(portion) < len(diff) else ""
-        ))
+        blocks.append(header + portion)
     return changes, "".join(blocks) or "No net file changes."
 
 
@@ -99,26 +148,65 @@ def renamed_sources(file_moves: list[dict], read_current) -> set[str]:
     return allowed
 
 
-def _parse_completion_report(text: str) -> tuple[dict, str]:
-    """Return the canonical report and why parsing failed, if it did."""
-    try:
-        payload = json.loads(text or "")
-    except (ValueError, TypeError):
-        return {}, ("The reply is not a JSON object. Reply with only the JSON report: "
-                    '{"status": "complete"|"blocked", "summary": "...", "behavior": [...], '
-                    '"verification": [...], "unverified": [...]}.')
-    if not isinstance(payload, dict):
-        return {}, "The reply must be a single JSON object, not a list or scalar."
+def extract_json_object(text: str, required_key: str, accept=None) -> dict | None:
+    """Pull a top-level JSON object holding ``required_key`` out of a model's reply.
+
+    The whole reply, fenced blocks and prose are scanned alike. Objects nested in
+    another are never candidates: a record quoted in the reply, such as
+    ``{"message": {"status": "Paid"}}``, can hold the same key. The last object
+    ``accept`` approves wins; when none is approved, the last object holding the key.
+    """
+    text = text or ""
+    decoder = json.JSONDecoder()
+    last_accepted = None
+    last_holding_key = None
+    position = text.find("{")
+    while position != -1:
+        try:
+            parsed, end = decoder.raw_decode(text, position)
+        except ValueError:
+            position = text.find("{", position + 1)
+            continue
+        if isinstance(parsed, dict) and required_key in parsed:
+            last_holding_key = parsed
+            if accept is None or accept(parsed):
+                last_accepted = parsed
+        # Continue after the object, so nothing nested in it is considered.
+        position = text.find("{", end)
+    if last_accepted is not None:
+        return last_accepted
+    return last_holding_key
+
+
+def _report_problem(payload: dict) -> str:
+    """Why a parsed completion report is not usable, or "" when it is."""
     if payload.get("status") not in ("complete", "blocked"):
-        return {}, 'The "status" field must be exactly "complete" or "blocked".'
+        return 'The "status" field must be exactly "complete" or "blocked".'
     if not isinstance(payload.get("summary"), str) or not payload["summary"].strip():
-        return {}, 'The "summary" field must be a non-empty string.'
+        return 'The "summary" field must be a non-empty string.'
     for key in ("behavior", "verification", "unverified"):
         values = payload.get(key)
         if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
-            return {}, f'The "{key}" field must be a list of non-empty strings (use [] when there are none).'
+            return f'The "{key}" field must be a list of non-empty strings (use [] when there are none).'
     if payload["status"] == "complete" and not payload["behavior"]:
-        return {}, 'A "complete" report must list at least one entry under "behavior".'
+        return 'A "complete" report must list at least one entry under "behavior".'
+    return ""
+
+
+def _is_usable_report(payload: dict) -> bool:
+    return not _report_problem(payload)
+
+
+def _parse_completion_report(text: str) -> tuple[dict, str]:
+    """Return the canonical report and why parsing failed, if it did."""
+    payload = extract_json_object(text, "status", accept=_is_usable_report)
+    if payload is None:
+        return {}, ('The reply holds no JSON object with a "status" field. Reply with only the JSON report: '
+                    '{"status": "complete"|"blocked", "summary": "...", "behavior": [...], '
+                    '"verification": [...], "unverified": [...]}.')
+    problem = _report_problem(payload)
+    if problem:
+        return {}, problem
     return {
         key: payload[key]
         for key in ("status", "summary", "behavior", "verification", "unverified")

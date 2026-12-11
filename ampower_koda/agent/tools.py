@@ -26,6 +26,18 @@ SUMMARY_MIN_LINES = READ_WHOLE_FILE_LINES + 1
 # Runs between signatures up to this long are shown verbatim.
 SUMMARY_KEEP_RUN = 6
 MAX_READ_RANGES = 20
+# Fieldtypes that carry no data, only form arrangement: frappe.model.display_fieldtypes.
+LAYOUT_FIELDTYPES = frozenset((
+    "Section Break",
+    "Column Break",
+    "Tab Break",
+    "Attachment Gallery",
+    "HTML",
+    "Button",
+    "Image",
+    "Fold",
+    "Heading",
+))
 
 
 def command_environment() -> dict:
@@ -911,10 +923,27 @@ def read_doctype_schema(app_name: str, doctype_name: str) -> str:
                 columns = frappe.db.get_table_columns(doctype_name) if hasattr(frappe.db, "get_table_columns") else []
             except Exception:
                 columns = []  # Single and virtual DocTypes have no table; their fields still apply
-            return json.dumps({"source": "installed site metadata", "name": meta.name,
-                "module": meta.module, "database_columns": columns,
-                "fields": [{key: field.get(key) for key in ("fieldname", "fieldtype", "options", "reqd")}
-                           for field in meta.fields if field.get("fieldname")]}, ensure_ascii=True)
+            # Imported here: koda_core imports this module at load time.
+            from ampower_koda.agent.koda_core import DOCTYPE_FIELD_KEYS
+
+            data_fields = []
+            for field in meta.fields:
+                if not field.get("fieldname"):
+                    continue
+                if field.get("fieldtype") in LAYOUT_FIELDTYPES:
+                    continue
+                data_fields.append({key: field.get(key) for key in DOCTYPE_FIELD_KEYS})
+            installed_schema = {
+                "source": "installed site metadata",
+                "name": meta.name,
+                "module": meta.module,
+                "is_submittable": meta.is_submittable,
+                "istable": meta.istable,
+                "issingle": meta.issingle,
+                "database_columns": columns,
+                "fields": data_fields,
+            }
+            return json.dumps(installed_schema, ensure_ascii=True)
         return f"DocType schema not found: {doctype_name}"
     except Exception as ex:
         return _tool_error("read_doctype_schema", ex, f"Error: {ex}")

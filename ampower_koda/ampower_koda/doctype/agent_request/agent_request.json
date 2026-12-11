@@ -125,11 +125,10 @@
    "label": "AI Model"
   },
   {
-   "default": "OpenAI",
    "fieldname": "ai_provider",
    "fieldtype": "Select",
    "label": "Provider",
-   "options": "OpenAI\nGemini\nClaude\nOpenRouter",
+   "options": "\nOpenAI\nGemini\nClaude\nOpenRouter",
    "reqd": 1
   },
   {
@@ -137,7 +136,6 @@
    "fieldtype": "Column Break"
   },
   {
-   "default": "gpt-6-luna",
    "fieldname": "ai_model",
    "fieldtype": "Autocomplete",
    "label": "Model",
@@ -451,7 +449,7 @@
   }
  ],
  "links": [],
- "modified": "2026-09-24 11:00:00.000000",
+ "modified": "2026-12-10 13:00:00.000000",
  "modified_by": "Administrator",
  "module": "Ampower Koda",
  "name": "Agent Request",
