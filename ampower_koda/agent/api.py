@@ -38,6 +38,9 @@ from ampower_koda.agent.git_ops import (
     run_git,
 )
 from ampower_koda.agent.graph import _app_file_exists
+from ampower_koda.agent.app_lock import AppBeingRemoved, app_in_use, target_app
+from ampower_koda.agent.fetch_app import fetch_problem, is_on_bench
+from ampower_koda.agent.remove_app import REMOVAL_TIMEOUT, removal_job_id, removal_problem
 from ampower_koda.agent import tools as agent_tools
 from ampower_koda.agent import koda_core
 from ampower_koda.agent import reasoning_catalog
@@ -116,8 +119,33 @@ def _whitelist_logged(fn):
     return wrapper
 
 
-def _validate_provider_key(doc):
-    """Ensure the AI provider is enabled and its API key is configured in settings."""
+def _refuse_if_app_is_being_removed(app_name: str) -> None:
+    """Refuse before anything on the request changes. enqueue_job checks again, for a removal that starts now."""
+    try:
+        with app_in_use((app_name or "").strip(), wait=0):
+            return
+    except AppBeingRemoved as exc:
+        frappe.throw(str(exc))
+
+
+def _keeps_app_on_bench(fn):
+    """For endpoints that write in the app's checkout themselves instead of queueing a job."""
+    @wraps(fn)
+    def wrapper(request_name, *args, **kwargs):
+        try:
+            with app_in_use(target_app(request_name), wait=0):
+                return fn(request_name, *args, **kwargs)
+        except AppBeingRemoved as exc:
+            frappe.throw(str(exc))
+    return wrapper
+
+
+def _validate_provider_key(doc, *, app_may_be_missing: bool = False):
+    """Ensure the AI provider is enabled, its API key is configured, and the target app is usable.
+
+    With ``app_may_be_missing``, an app that is not on this bench passes when
+    the job about to start can get it from the request's GitHub repository.
+    """
     settings = frappe.get_single("Agent Settings")
     if not settings.enable_ai_agent:
         frappe.throw(_("AI Coding Agent is disabled in Agent Settings."))
@@ -133,6 +161,15 @@ def _validate_provider_key(doc):
     if not koda_core.provider_api_key(provider):
         label = koda_core.PROVIDER_KEY_SOURCES[provider].label
         frappe.throw(_("{0} is not set in Agent Settings.").format(label))
+
+    app_name = (doc.target_app_name or "").strip()
+    _refuse_if_app_is_being_removed(app_name)
+    if app_may_be_missing and app_name and not is_on_bench(app_name):
+        token = doc.get_password("github_token", raise_exception=False) or ""
+        problem = fetch_problem(app_name, (doc.github_repo_url or "").strip(), token)
+        if problem:
+            frappe.throw(_("App {0} is not on this bench and cannot be fetched: {1}").format(app_name, problem))
+        return
 
     validate_target_app(doc.target_app_name)
 
@@ -151,7 +188,7 @@ def start_agent(request_name: str):
         if doc.status not in RESTARTABLE_STATUSES:
             frappe.throw(_("Agent is already busy (status: {0}).").format(doc.status))
 
-    _validate_provider_key(doc)
+    _validate_provider_key(doc, app_may_be_missing=True)
 
     frappe.db.set_value(DOCTYPE_NAME, request_name, {
         "status": "Queued",
@@ -277,6 +314,7 @@ def _start_push(doc, push_branch: int, create_pr: int) -> dict:
     if not push_branch and not create_pr:
         frappe.throw(_("Select at least one action (push branch or create PR)."))
 
+    _refuse_if_app_is_being_removed(doc.target_app_name)
     _refuse_other_work(doc)
     # A failed push or PR leaves its error while the push awaits approval again.
     frappe.db.set_value(DOCTYPE_NAME, doc.name, {"status": "Pushing", "error_log": ""})
@@ -686,6 +724,7 @@ def approve_push(request_name: str, push_branch: int = 1, create_pr: int = 1):
 
 @frappe.whitelist()
 @_whitelist_logged
+@_keeps_app_on_bench
 def checkout_base_branch(request_name: str):
     """Manually checkout the base branch for the target app."""
     if not request_name:
@@ -808,6 +847,7 @@ def run_selected_bench_commands(request_name: str, commands: str = None):
         _append_bench_log(request_name, "No bench commands selected: nothing was run.")
         return {"status": "skipped", "message": _("No bench commands selected: nothing was run.")}
 
+    _refuse_if_app_is_being_removed(doc.target_app_name)
     previous_status = doc.status
     frappe.db.set_value(DOCTYPE_NAME, request_name, "status", "Building")
     frappe.db.commit()
@@ -1501,6 +1541,7 @@ def get_file_content(request_name: str, file_path: str):
 
 @frappe.whitelist()
 @_whitelist_logged
+@_keeps_app_on_bench
 def save_file_content(request_name: str, file_path: str, content: str, expected_sha256: str = None):
     """Save edited file content from the IDE to the agent branch working tree.
 
@@ -1597,6 +1638,41 @@ def cancel_agent_request(request_name: str):
     frappe.db.commit()
     stop_job(doc.get("rq_job_id") or "")
     return {"status": "ok", "message": _("Request cancelled.")}
+
+
+@frappe.whitelist()
+@_whitelist_logged
+def remove_target_app(request_name: str, confirm_app_name: str):
+    """Queue uninstalling the request's app from this site and removing it from the bench.
+
+    Refused while any request needs the app. The job checks that again, because
+    requests may start while it waits in the queue.
+    """
+    # Tables are deleted, so write access to the request alone is not enough.
+    frappe.only_for("System Manager")
+    doc = frappe.get_doc(DOCTYPE_NAME, request_name)
+    doc.check_permission("write")
+    app_name = (doc.target_app_name or "").strip()
+    if not app_name or (confirm_app_name or "").strip() != app_name:
+        frappe.throw(_("Type the app's name, {0}, to confirm removing it.").format(app_name))
+    _refuse_if_app_is_being_removed(app_name)
+    problem = removal_problem(app_name)
+    if problem:
+        frappe.throw(problem, title=_("The app was not removed"))
+
+    job = frappe.enqueue(
+        "ampower_koda.agent.remove_app.run_app_removal",
+        queue="default",
+        timeout=REMOVAL_TIMEOUT,
+        job_id=removal_job_id(app_name),
+        deduplicate=True,
+        request_name=request_name,
+        app_name=app_name,
+        requested_by=frappe.session.user,
+    )
+    if not job:
+        frappe.throw(_("App {0} is already being removed.").format(app_name))
+    return {"status": "ok", "message": _("Removing app {0}. Progress is added to the bench log.").format(app_name)}
 
 
 @frappe.whitelist()

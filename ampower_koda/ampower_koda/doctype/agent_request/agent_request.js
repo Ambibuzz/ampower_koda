@@ -681,7 +681,9 @@ function setup_action_buttons(frm) {
         }, __('Actions'));
     }
 
-    if (running.indexOf(status) !== -1) {
+    // A started request waits as Queued until a worker takes it.
+    var is_waiting_for_worker = status === 'Queued' && !!frm.doc.agent_run_id;
+    if (running.indexOf(status) !== -1 || is_waiting_for_worker) {
         frm.add_custom_button(__('Cancel'), function () {
             cancel_request(frm);
         }, __('Actions'));
@@ -707,6 +709,50 @@ function setup_action_buttons(frm) {
             frappe.set_route('koda-replay', frm.doc.name);
         }, __('Actions'));
     }
+
+    if (non_running && frm.doc.target_app_name && frappe.user.has_role('System Manager')) {
+        frm.add_custom_button(__('Remove App from Bench'), function () {
+            open_remove_app_dialog(frm);
+        }, __('Actions'));
+    }
+}
+
+function open_remove_app_dialog(frm) {
+    var app_name = frm.doc.target_app_name.trim();
+    var warning = __('This uninstalls {0} from this site, which deletes its DocTypes and all their data, and then removes it from the bench.', [app_name.bold()])
+        + '<br><br>'
+        + __('The database is backed up first, and the code is moved to archived/apps. Requests that are queued, running or not pushed yet block the removal.');
+    var dialog = new frappe.ui.Dialog({
+        title: __('Remove App from Bench'),
+        fields: [
+            { fieldtype: 'HTML', options: '<p>' + warning + '</p>' },
+            {
+                fieldtype: 'Data',
+                fieldname: 'confirm_app_name',
+                label: __('Type {0} to confirm', [app_name]),
+                reqd: 1
+            }
+        ],
+        primary_action_label: __('Remove App'),
+        primary_action: function (values) {
+            if (values.confirm_app_name.trim() !== app_name) {
+                frappe.msgprint(__('The name does not match {0}.', [app_name]));
+                return;
+            }
+            frappe.call({
+                method: 'ampower_koda.agent.api.remove_target_app',
+                args: { request_name: frm.doc.name, confirm_app_name: values.confirm_app_name },
+                freeze: true,
+                freeze_message: __('Checking requests...'),
+                callback: function (r) {
+                    dialog.hide();
+                    frappe.show_alert({ message: r.message.message, indicator: 'blue' });
+                }
+            });
+        }
+    });
+    dialog.get_primary_btn().removeClass('btn-primary').addClass('btn-danger');
+    dialog.show();
 }
 
 function open_follow_up_dialog(frm) {
@@ -1150,6 +1196,20 @@ function setup_realtime_listeners(frm) {
 
     frappe.realtime.on('agent_progress', function (data) {
         if (!data || data.request_name !== frm.doc.name) return;
+        frm.reload_doc();
+    });
+
+    frappe.realtime.on('koda_app_removal', function (data) {
+        if (!data || data.request_name !== frm.doc.name) return;
+        if (data.state === 'running') {
+            frappe.show_alert({ message: frappe.utils.escape_html(data.message), indicator: 'blue' });
+            return;
+        }
+        frappe.msgprint({
+            title: data.state === 'done' ? __('App removed') : __('App not removed'),
+            message: frappe.utils.escape_html(data.message),
+            indicator: data.state === 'done' ? 'green' : 'red'
+        });
         frm.reload_doc();
     });
 
