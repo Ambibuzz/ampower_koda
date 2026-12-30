@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import frappe
 
+from ampower_koda.agent.app_lock import AppBeingRemoved, app_in_use, target_app
+
 DOCTYPE = "Agent Request"
 
 
@@ -121,6 +123,19 @@ def set_request_value(request_name: str, values, value=None, **kwargs):
     return frappe.db.set_value(DOCTYPE, filters, values, value, **kwargs)
 
 
+def _record_stop(request_name: str, status: str, message: str) -> None:
+    """Show why the current run ended, unless a newer run owns the request."""
+    try:
+        set_request_value(request_name, {"status": status, "error_log": message})
+        frappe.db.commit()
+        owner = frappe.db.get_value(DOCTYPE, request_name, "owner") or "Administrator"
+        check_active()
+        frappe.publish_realtime("agent_progress", {"request_name": request_name,
+            "status": status, "message": message}, user=owner)
+    except RunStopped:
+        pass
+
+
 def managed_job(fn):
     @wraps(fn)
     def wrapped(request_name: str, *args, run_id: str = "", run_timeout: int = WORKER_TIMEOUT_SECONDS, **kwargs):
@@ -130,23 +145,18 @@ def managed_job(fn):
         with run_context(request_name, run_id, run_timeout):
             try:
                 check_active()
-                return fn(request_name, *args, **kwargs)
+                with app_in_use(target_app(request_name)):
+                    return fn(request_name, *args, **kwargs)
             except RunStopped:
                 return
+            except AppBeingRemoved as exc:
+                _record_stop(request_name, stopped_status(fn.__name__), str(exc))
+                return
             except RunDeadline as exc:
-                try:
-                    message = str(exc) if current_run().journal else (
-                        "Worker time budget reached. Retry this phase; "
-                        "execution has not produced a resumable checkpoint.")
-                    status = stopped_status(fn.__name__)
-                    set_request_value(request_name, {"status": status, "error_log": message})
-                    frappe.db.commit()
-                    owner = frappe.db.get_value(DOCTYPE, request_name, "owner") or "Administrator"
-                    check_active()
-                    frappe.publish_realtime("agent_progress", {"request_name": request_name,
-                        "status": status, "message": message}, user=owner)
-                except RunStopped:
-                    pass
+                message = str(exc) if current_run().journal else (
+                    "Worker time budget reached. Retry this phase; "
+                    "execution has not produced a resumable checkpoint.")
+                _record_stop(request_name, stopped_status(fn.__name__), message)
                 return
     return wrapped
 
@@ -167,6 +177,7 @@ def enqueue_job(method: str, *, request_name: str, queue="default", timeout=WORK
         values["execution_checkpoint"] = ""
     frappe.db.set_value(DOCTYPE, request_name, values)
     frappe.db.commit()
+    _stop_if_app_is_being_removed(request_name, run_id, stopped_status(method.rpartition(".")[2]))
     try:
         job = frappe.enqueue(method, queue=queue, timeout=timeout, job_id=run_id,
                              request_name=request_name, run_id=run_id, run_timeout=timeout, **kwargs)
@@ -187,6 +198,19 @@ def enqueue_job(method: str, *, request_name: str, queue="default", timeout=WORK
         if status == "Cancelled":
             stop_job(str(job_id))
     return job
+
+
+def _stop_if_app_is_being_removed(request_name: str, run_id: str, status: str) -> None:
+    """Called once the request's new run is committed, so that a removal starting later sees it."""
+    try:
+        with app_in_use(target_app(request_name)):
+            return
+    except AppBeingRemoved as exc:
+        frappe.db.set_value(DOCTYPE, {"name": request_name, "agent_run_id": run_id,
+                                     "status": ["!=", "Cancelled"]},
+                            {"status": status, "error_log": str(exc)})
+        frappe.db.commit()
+        frappe.throw(str(exc))
 
 
 def stop_job(job_id: str) -> None:
