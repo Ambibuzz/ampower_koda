@@ -246,6 +246,36 @@ def clone_app(app_name: str, repo_url: str, token: str, base_branch: str) -> tup
         shutil.rmtree(temporary, ignore_errors=True)
 
 
+def update_checkout(folder: str, repo_url: str, token: str, branch: str) -> str:
+    """Bring the checked-out ``branch`` up to date with GitHub. Returns why that cannot be done, or "".
+
+    The branch is only ever moved forward: local commits are never dropped.
+    The caller has checked the URL and token, and that ``branch`` is checked
+    out without changes.
+    """
+    owner, repo = _parse_github_repo(repo_url)
+    env, secrets = _token_env(token.strip())
+    # By URL: the remote that matches the repository can have any name.
+    ok, out = run_git(
+        ["fetch", "--quiet", "--no-tags", f"https://github.com/{owner}/{repo}.git", f"refs/heads/{branch}"],
+        cwd=folder, env=env, secrets=secrets, timeout=CLONE_TIMEOUT,
+    )
+    if not ok:
+        return f"Could not get branch '{branch}' of {owner}/{repo} to compare it with: {out}"
+
+    ok, out = run_git_stdout(["rev-list", "--left-right", "--count", "HEAD...FETCH_HEAD"], cwd=folder)
+    if not ok:
+        return f"Could not compare branch '{branch}' with GitHub."
+    only_here, only_on_github = (int(count) for count in out.split())
+    if only_here:
+        return f"Its branch '{branch}' has {only_here} commit(s) that are not on GitHub. Push them first."
+    if only_on_github:
+        ok, out = run_git(["merge", "--quiet", "--ff-only", "FETCH_HEAD"], cwd=folder)
+        if not ok:
+            return f"Could not update branch '{branch}' to the version on GitHub: {out}"
+    return ""
+
+
 def configure_git_identity(
     app_name: str,
     git_user_name: str = "AI Agent",
