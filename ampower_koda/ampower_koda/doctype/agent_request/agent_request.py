@@ -16,6 +16,20 @@ class AgentRequest(Document):
         if not self.owner:
             self.owner = frappe.session.user
         self._set_defaults_from_settings()
+        self._forget_copied_run()
+
+    def _forget_copied_run(self):
+        """A duplicated request arrives with the original's run and branch, which are not its own."""
+        if self.get("agent_run_id") or self.get("branch_name"):
+            self.status = "Queued"
+            self.agent_run_id = ""
+            self.rq_job_id = ""
+            self.execution_checkpoint = ""
+            self.pending_bench_commands = ""
+            # Checking out the base branch discards work on the branch recorded here.
+            self.branch_name = ""
+            self.pr_url = ""
+            self.pr_number = 0
 
     def _normalize_json_fields(self):
         """Blank JSON fields must be NULL, not '' — empty strings fail json_valid()."""
@@ -55,6 +69,7 @@ class AgentRequest(Document):
 
         if not (self.target_app_name or "").strip():
             frappe.throw(_("Target App Name is required"))
+        self._refuse_other_app_after_start()
         if not (self.github_repo_url or "").strip():
             frappe.throw(_("GitHub Repo URL is required"))
 
@@ -70,3 +85,20 @@ class AgentRequest(Document):
                 if row.prompt_key in seen:
                     frappe.throw(_("Duplicate prompt type not allowed: {0}").format(row.prompt_key))
                 seen.add(row.prompt_key)
+
+    def _refuse_other_app_after_start(self):
+        """The request's lock, branch and unpushed work belong to the app it was started in."""
+        # The stored values: a client can submit any status with its change.
+        stored = self.get_doc_before_save()
+        if not stored:
+            return
+        stored_app = (stored.target_app_name or "").strip()
+        if self.target_app_name.strip() == stored_app:
+            return
+        never_started = stored.status == "Queued" and not stored.agent_run_id
+        if never_started or stored.status in ("Failed", "Cancelled"):
+            return
+        frappe.throw(
+            _("The target app cannot be changed from {0} while the request is {1}. "
+              "Create a new request for the other app.").format(stored_app, _(stored.status))
+        )
