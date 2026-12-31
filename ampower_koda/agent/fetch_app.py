@@ -6,22 +6,26 @@ Only git receives the GitHub token: pip and yarn run code from the repository
 and its dependencies, and ``bench get-app`` would pass the token on to them.
 And services are not reloaded, because that would kill the job doing this.
 
-The app is not installed on the site: that changes the database.
+The app is not installed on a site here: see install_app.
 """
 
 import importlib
+import importlib.metadata
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import frappe
 from frappe.utils.synchronization import filelock
 
 from ampower_koda.agent.atomic import atomic_write, read_bytes
 from ampower_koda.agent.git_ops import (
-    CLONE_TIMEOUT,
     bench_apps_dir,
     clone_app,
     github_access_problem,
@@ -29,8 +33,8 @@ from ampower_koda.agent.git_ops import (
     make_importable,
     redact,
     run_git_stdout,
+    update_checkout,
 )
-from ampower_koda.agent.run_control import check_active
 from ampower_koda.agent.tools import command_environment
 
 INSTALL_STEP_TIMEOUT = 600
@@ -72,13 +76,14 @@ def ensure_app_on_bench(app_name: str, *, repo_url: str, token: str, base_branch
         cloned_now = False
         if os.path.lexists(app_folder):
             # Left by an interrupted run, or cloned by hand: finish setting it up.
-            if not is_checkout_of(app_folder, repo_url):
+            show_step(f"App '{app_name}' has a folder on this bench. Comparing it with GitHub...")
+            problem = _make_folder_current(app_folder, repo_url, token, base_branch)
+            if problem:
                 raise ValueError(
-                    f"App '{app_name}' is not registered on this bench, but {app_folder} exists and is not "
-                    "a checkout of the request's repository. Move it away or correct the GitHub Repo URL."
+                    f"App '{app_name}' is not registered on this bench, but {app_folder} exists. {problem} "
+                    "Correct this or move the folder away, then start again. Nothing was installed."
                 )
         else:
-            check_active(reserve=CLONE_TIMEOUT)
             show_step(f"App '{app_name}' is not on this bench. Getting it from GitHub...")
             cloned_now, result = clone_app(app_name, repo_url, token, base_branch)
             if not cloned_now:
@@ -92,28 +97,63 @@ def ensure_app_on_bench(app_name: str, *, repo_url: str, token: str, base_branch
                 shutil.rmtree(app_folder, ignore_errors=True)
             raise
 
-    show_step(
-        f"App '{app_name}' was added to this bench. Restart the bench's processes when no "
-        "request is running, so that every worker can load it. To install it on a site, restart first, "
-        "then run clear-cache and install-app: with an old cache, Frappe can skip the app's DocTypes."
-    )
+    show_step(f"App '{app_name}' was added to this bench.")
+
+
+def _make_folder_current(app_folder: str, repo_url: str, token: str, base_branch: str) -> str:
+    """Bring a folder that is already there to the code the request asks for. Returns why that cannot be done, or "".
+
+    The folder can hold someone's work, so nothing in it is ever discarded.
+    """
+    if not is_checkout_of(app_folder, repo_url):
+        return "It is not a checkout of the request's repository. The GitHub Repo URL may be wrong."
+
+    on_a_branch, branch = run_git_stdout(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=app_folder)
+    if not on_a_branch:
+        return f"It has no branch checked out. The request needs branch '{base_branch}'."
+    if branch.strip() != base_branch:
+        return f"It is on branch '{branch.strip()}', and the request needs branch '{base_branch}'."
+
+    status_read, status = run_git_stdout(["status", "--porcelain", "--untracked-files=no"], cwd=app_folder)
+    if not status_read:
+        return "Its uncommitted changes could not be read."
+    if status.strip():
+        return f"It has uncommitted changes:\n{status.rstrip()}\n"
+    untracked = sorted(path for path in _untracked_paths(app_folder) if not _is_made_by_an_install(path))
+    if untracked:
+        return f"It has files that are not in git: {', '.join(untracked[:10])}."
+
+    problem = update_checkout(app_folder, repo_url, token, base_branch)
+    if problem:
+        return problem
+    # The folder of a repository can have another name than the app in it. Listed on the
+    # bench under the wrong name, it would make bench commands fail on every site.
+    app_name = os.path.basename(app_folder)
+    if not os.path.isfile(os.path.join(app_folder, app_name, "hooks.py")):
+        return f"It does not contain an app named '{app_name}'."
+    return ""
+
+
+def _is_made_by_an_install(path: str) -> bool:
+    folders = path.split("/")
+    if "/public/dist/" in path:
+        return True
+    # Building an app can import it, and not every app ignores the __pycache__ this leaves.
+    return any(name in ("node_modules", "__pycache__") or name.endswith(".egg-info") for name in folders)
 
 
 def _set_up(app_name: str, app_folder: str, show_step) -> None:
     """Install the app's dependencies, then register it on the bench."""
-    untracked_before = _untracked_paths(app_folder)
     environment = command_environment()
+    with new_files_hidden_from_git(app_folder):
+        show_step(f"Installing Python packages for '{app_name}'...")
+        _run_step(_pip_install_command(app_folder), app_folder, environment)
 
-    show_step(f"Installing Python packages for '{app_name}'...")
-    _run_step(_pip_install_command(app_folder), app_folder, environment)
-
-    if os.path.isfile(os.path.join(app_folder, "package.json")):
-        show_step(f"Installing JavaScript packages for '{app_name}'...")
-        yarn = shutil.which("yarn", path=environment.get("PATH")) or "yarn"
-        # --pure-lockfile: yarn.lock belongs to the app's authors.
-        _run_step([yarn, "install", "--check-files", "--pure-lockfile"], app_folder, environment)
-
-    _ignore_locally(app_folder, _untracked_paths(app_folder) - untracked_before)
+        if os.path.isfile(os.path.join(app_folder, "package.json")):
+            show_step(f"Installing JavaScript packages for '{app_name}'...")
+            yarn = shutil.which("yarn", path=environment.get("PATH")) or "yarn"
+            # --pure-lockfile: yarn.lock belongs to the app's authors.
+            _run_step([yarn, "install", "--check-files", "--pure-lockfile"], app_folder, environment)
 
     importlib.invalidate_caches()
     make_importable(app_name)
@@ -130,7 +170,6 @@ def _pip_install_command(app_folder: str) -> list[str]:
 
 
 def _run_step(command: list[str], folder: str, environment: dict) -> None:
-    check_active(reserve=INSTALL_STEP_TIMEOUT)
     shown = " ".join(command)
     try:
         result = subprocess.run(
@@ -151,19 +190,63 @@ def _run_step(command: list[str], folder: str, environment: dict) -> None:
         raise RuntimeError(f"`{shown}` failed (exit {result.returncode}):\n{output[-2000:]}")
 
 
-def uninstall_package(app_name: str) -> None:
-    """Remove the app from the bench's Python environment. Its dependencies stay: other apps may use them."""
+def packages_installed_from(app_folder: str) -> list[str]:
+    """The Python packages that were installed from this folder with ``pip install -e``.
+
+    An app's package can have another name than the app, and a package with the
+    app's name can be an unrelated one. Only the folder identifies it.
+    """
+    # Another process may have installed or removed packages since this worker started.
+    importlib.invalidate_caches()
+    wanted = os.path.realpath(app_folder)
+    names = set()
+    for package in importlib.metadata.distributions():
+        source_folder = _editable_source_folder(package)
+        if source_folder and os.path.realpath(source_folder) == wanted:
+            names.add(package.metadata["Name"])
+    return sorted(names)
+
+
+def _editable_source_folder(package: importlib.metadata.Distribution) -> str:
+    """The folder an editable package was installed from, or "" for any other package."""
+    try:
+        record = json.loads(package.read_text("direct_url.json") or "{}")
+    except ValueError:
+        return ""
+    if not record.get("dir_info", {}).get("editable"):
+        return ""
+    source = urlsplit(record.get("url", ""))
+    if source.scheme != "file":
+        return ""
+    return url2pathname(source.path)
+
+
+def uninstall_packages(package_names: list[str]) -> None:
+    """Remove packages from the bench's Python environment. Their dependencies stay: other apps may use them."""
     if importlib.util.find_spec("pip"):
-        command = [sys.executable, "-m", "pip", "uninstall", "--yes", app_name]
+        command = [sys.executable, "-m", "pip", "uninstall", "--yes", *package_names]
     else:
-        command = ["uv", "pip", "uninstall", app_name, "--python", sys.executable]
+        command = ["uv", "pip", "uninstall", *package_names, "--python", sys.executable]
     _run_step(command, bench_apps_dir(), command_environment())
 
 
 def _untracked_paths(app_folder: str) -> set[str]:
-    _, out = run_git_stdout(
+    ok, out = run_git_stdout(
         ["ls-files", "--others", "--exclude-standard", "--directory", "-z"], cwd=app_folder)
+    if not ok:
+        raise RuntimeError(f"Could not list the untracked files of {app_folder}.")
     return {path for path in out.split("\0") if path}
+
+
+@contextmanager
+def new_files_hidden_from_git(app_folder: str):
+    """Hide the files that an install step creates in the app's checkout, also when the step fails."""
+    # What an interrupted install left behind is not someone's file, so it gets hidden as well.
+    untracked_before = {path for path in _untracked_paths(app_folder) if not _is_made_by_an_install(path)}
+    try:
+        yield
+    finally:
+        _ignore_locally(app_folder, _untracked_paths(app_folder) - untracked_before)
 
 
 def _ignore_locally(app_folder: str, paths: set[str]) -> None:
@@ -172,12 +255,12 @@ def _ignore_locally(app_folder: str, paths: set[str]) -> None:
     Untracked files would otherwise look like someone's uncommitted work and
     stop the run, or be committed with the agent's change.
     """
-    if not paths:
-        return
     exclude_file = os.path.join(app_folder, ".git", "info", "exclude")
     os.makedirs(os.path.dirname(exclude_file), exist_ok=True)
     with open(exclude_file, "a", encoding="utf-8", newline="\n") as stream:
         stream.write("\n# Generated when Koda installed this app\n")
+        # Python adds these later, whenever the app is loaded, and not every app ignores them.
+        stream.write("__pycache__/\n")
         for path in sorted(paths):
             stream.write(f"/{path}\n")
 
