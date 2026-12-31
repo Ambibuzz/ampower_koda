@@ -19,11 +19,10 @@ from ampower_koda.agent import tools as agent_tools
 from ampower_koda.agent import render_check, verification
 from ampower_koda.agent.checkpoint import ExecutionJournal, restore_checkpoint, cleanup_temporaries
 from ampower_koda.agent.run_control import (
-    managed_job, current_run, check_active, set_request_value, run_context, RunStopped,
+    managed_job, current_run, check_active, refuse_other_app, set_request_value, run_context, RunStopped,
 )
 from ampower_koda.agent.graph import _get_bench_env, _message_content_to_str
 from ampower_koda.agent.app_lock import app_in_use
-from ampower_koda.agent.fetch_app import ensure_app_on_bench
 from ampower_koda.agent.git_ops import (
     KODA_CLEAN_EXCLUDES,
     branch_exists,
@@ -337,23 +336,10 @@ def validate_target_app(app_name: str) -> str:
     return app_name
 
 
-def _fetch_target_app(doc) -> None:
-    """Get the request's app from GitHub if this bench does not have it, showing each step on the form."""
-    def show_step(message):
-        _update_status(doc.name, doc.owner or frappe.session.user, "Understanding", message)
-
-    ensure_app_on_bench(
-        (doc.target_app_name or "").strip(),
-        repo_url=(doc.github_repo_url or "").strip(),
-        token=doc.get_password("github_token", raise_exception=False) or "",
-        base_branch=(doc.base_branch or "main").strip(),
-        show_step=show_step,
-    )
-
-
-def _get_doc_config(request_name: str, *, fetch_missing_app: bool = False) -> dict:
+def _get_doc_config(request_name: str) -> dict:
     """Load the Agent Request document and return config needed for the graph state."""
     doc = frappe.get_doc(DOCTYPE_NAME, request_name)
+    refuse_other_app(doc.target_app_name)
     settings = frappe.get_single("Agent Settings")
 
     if not settings.enable_ai_agent:
@@ -367,9 +353,6 @@ def _get_doc_config(request_name: str, *, fetch_missing_app: bool = False) -> di
         frappe.throw(f"{label} not set in Agent Settings")
 
     _apply_langsmith(settings)
-
-    if fetch_missing_app:
-        _fetch_target_app(doc)
 
     return {
         "doc": doc,
@@ -436,8 +419,7 @@ def run_planning_phase(request_name: str, plan_feedback: str = "") -> None:
     """
     frappe.set_user("Administrator")
     try:
-        # Only a fresh run may fetch: a plan being revised was made from code already here.
-        config = _get_doc_config(request_name, fetch_missing_app=not plan_feedback)
+        config = _get_doc_config(request_name)
     except Exception as e:
         _config_failed(request_name, "Agent Planning Config Error", e)
         return
@@ -1279,6 +1261,7 @@ def run_selected_bench_commands(request_name: str, commands: list, previous_stat
     try:
         # The API checked the checkout when queuing; it may have moved since.
         doc = frappe.get_doc(DOCTYPE_NAME, request_name)
+        refuse_other_app(doc.target_app_name)
         refused = bench_branch_refusal(
             (doc.target_app_name or "").strip(), doc.branch_name,
             allowed=((doc.base_branch or "main").strip(),),

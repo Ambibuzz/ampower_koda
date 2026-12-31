@@ -38,8 +38,11 @@ from ampower_koda.agent.git_ops import (
     run_git,
 )
 from ampower_koda.agent.graph import _app_file_exists
-from ampower_koda.agent.app_lock import AppBeingRemoved, app_in_use, target_app
-from ampower_koda.agent.fetch_app import fetch_problem, is_on_bench
+from ampower_koda.agent.app_lock import AppBeingInstalled, AppBeingRemoved, app_in_use, no_app_install, target_app
+from ampower_koda.agent.install_app import (
+    INSTALL_TIMEOUT, app_state, install_job_id, install_problem, reinstalls_app, run_app_install,
+)
+from ampower_koda.agent.install_mark import read_mark, write_mark
 from ampower_koda.agent.remove_app import REMOVAL_TIMEOUT, removal_job_id, removal_problem
 from ampower_koda.agent import tools as agent_tools
 from ampower_koda.agent import koda_core
@@ -119,12 +122,12 @@ def _whitelist_logged(fn):
     return wrapper
 
 
-def _refuse_if_app_is_being_removed(app_name: str) -> None:
-    """Refuse before anything on the request changes. enqueue_job checks again, for a removal that starts now."""
+def _refuse_if_bench_is_changing(app_name: str) -> None:
+    """Refuse before anything on the request changes. enqueue_job checks again, for a removal or install that starts now."""
     try:
-        with app_in_use((app_name or "").strip(), wait=0):
+        with no_app_install(wait=0), app_in_use((app_name or "").strip(), wait=0):
             return
-    except AppBeingRemoved as exc:
+    except (AppBeingInstalled, AppBeingRemoved) as exc:
         frappe.throw(str(exc))
 
 
@@ -140,12 +143,8 @@ def _keeps_app_on_bench(fn):
     return wrapper
 
 
-def _validate_provider_key(doc, *, app_may_be_missing: bool = False):
-    """Ensure the AI provider is enabled, its API key is configured, and the target app is usable.
-
-    With ``app_may_be_missing``, an app that is not on this bench passes when
-    the job about to start can get it from the request's GitHub repository.
-    """
+def _validate_provider_key(doc):
+    """Ensure the AI provider is enabled, its API key is configured, and the target app is usable."""
     settings = frappe.get_single("Agent Settings")
     if not settings.enable_ai_agent:
         frappe.throw(_("AI Coding Agent is disabled in Agent Settings."))
@@ -163,13 +162,12 @@ def _validate_provider_key(doc, *, app_may_be_missing: bool = False):
         frappe.throw(_("{0} is not set in Agent Settings.").format(label))
 
     app_name = (doc.target_app_name or "").strip()
-    _refuse_if_app_is_being_removed(app_name)
-    if app_may_be_missing and app_name and not is_on_bench(app_name):
-        token = doc.get_password("github_token", raise_exception=False) or ""
-        problem = fetch_problem(app_name, (doc.github_repo_url or "").strip(), token)
-        if problem:
-            frappe.throw(_("App {0} is not on this bench and cannot be fetched: {1}").format(app_name, problem))
-        return
+    _refuse_if_bench_is_changing(app_name)
+    state = app_state(app_name)
+    if state == "missing":
+        frappe.throw(_("App {0} is not on this bench. Click Start Agent on the request to install it.").format(app_name))
+    if state == "installing":
+        frappe.throw(_("App {0} is being installed. Start the agent when that has finished.").format(app_name))
 
     validate_target_app(doc.target_app_name)
 
@@ -188,7 +186,7 @@ def start_agent(request_name: str):
         if doc.status not in RESTARTABLE_STATUSES:
             frappe.throw(_("Agent is already busy (status: {0}).").format(doc.status))
 
-    _validate_provider_key(doc, app_may_be_missing=True)
+    _validate_provider_key(doc)
 
     frappe.db.set_value(DOCTYPE_NAME, request_name, {
         "status": "Queued",
@@ -314,7 +312,7 @@ def _start_push(doc, push_branch: int, create_pr: int) -> dict:
     if not push_branch and not create_pr:
         frappe.throw(_("Select at least one action (push branch or create PR)."))
 
-    _refuse_if_app_is_being_removed(doc.target_app_name)
+    _refuse_if_bench_is_changing(doc.target_app_name)
     _refuse_other_work(doc)
     # A failed push or PR leaves its error while the push awaits approval again.
     frappe.db.set_value(DOCTYPE_NAME, doc.name, {"status": "Pushing", "error_log": ""})
@@ -847,7 +845,7 @@ def run_selected_bench_commands(request_name: str, commands: str = None):
         _append_bench_log(request_name, "No bench commands selected: nothing was run.")
         return {"status": "skipped", "message": _("No bench commands selected: nothing was run.")}
 
-    _refuse_if_app_is_being_removed(doc.target_app_name)
+    _refuse_if_bench_is_changing(doc.target_app_name)
     previous_status = doc.status
     frappe.db.set_value(DOCTYPE_NAME, request_name, "status", "Building")
     frappe.db.commit()
@@ -1642,6 +1640,51 @@ def cancel_agent_request(request_name: str):
 
 @frappe.whitelist()
 @_whitelist_logged
+def get_target_app_state(request_name: str):
+    """Whether Start Agent can start, or the request's app has to be installed first (see install_app.app_state)."""
+    doc = frappe.get_doc(DOCTYPE_NAME, request_name)
+    doc.check_permission("read")
+    app_name = (doc.target_app_name or "").strip()
+    state = app_state(app_name)
+    last_step = read_mark(app_name).get("last_step", "") if state == "unfinished" else ""
+    return {"state": state, "last_step": last_step, "reinstalls": reinstalls_app(app_name)}
+
+
+@frappe.whitelist(methods=["POST"])
+@_whitelist_logged
+def install_target_app(request_name: str):
+    """Queue installing the request's app on the bench and on this site. The request itself stays as it is."""
+    # This runs the app's code on the server and restarts the bench.
+    frappe.only_for("System Manager")
+    doc = frappe.get_doc(DOCTYPE_NAME, request_name)
+    doc.check_permission("write")
+    app_name = (doc.target_app_name or "").strip()
+    _refuse_if_bench_is_changing(app_name)
+    token = doc.get_password("github_token", raise_exception=False) or ""
+    problem = install_problem(app_name, (doc.github_repo_url or "").strip(), token)
+    if problem:
+        frappe.throw(problem, title=_("The app was not installed"))
+
+    # Before the job, which stops when it finds no mark.
+    if read_mark(app_name) is None:
+        write_mark(app_name, {})
+    job = frappe.enqueue(
+        run_app_install,
+        queue="default",
+        timeout=INSTALL_TIMEOUT,
+        job_id=install_job_id(app_name),
+        deduplicate=True,
+        request_name=request_name,
+        app_name=app_name,
+        requested_by=frappe.session.user,
+    )
+    if not job:
+        frappe.throw(_("App {0} is already being installed.").format(app_name))
+    return {"status": "ok", "message": _("Installing app {0}. Progress is added to the bench log.").format(app_name)}
+
+
+@frappe.whitelist(methods=["POST"])
+@_whitelist_logged
 def remove_target_app(request_name: str, confirm_app_name: str):
     """Queue uninstalling the request's app from this site and removing it from the bench.
 
@@ -1655,7 +1698,7 @@ def remove_target_app(request_name: str, confirm_app_name: str):
     app_name = (doc.target_app_name or "").strip()
     if not app_name or (confirm_app_name or "").strip() != app_name:
         frappe.throw(_("Type the app's name, {0}, to confirm removing it.").format(app_name))
-    _refuse_if_app_is_being_removed(app_name)
+    _refuse_if_bench_is_changing(app_name)
     problem = removal_problem(app_name)
     if problem:
         frappe.throw(problem, title=_("The app was not removed"))

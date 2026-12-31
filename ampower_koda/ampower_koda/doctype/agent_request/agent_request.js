@@ -557,7 +557,10 @@ function update_request_type_help(frm) {
 // ---------------------------------------------------------------------------
 
 function toggle_config_readonly(frm) {
-    var editable = ['Queued', 'Failed', 'Cancelled'].indexOf(frm.doc.status || 'Queued') !== -1;
+    // A started request waits as Queued until a worker takes it. A copy of one has not been started.
+    var is_waiting_for_worker = frm.doc.status === 'Queued' && !!frm.doc.agent_run_id;
+    var can_configure = ['Queued', 'Failed', 'Cancelled'].indexOf(frm.doc.status || 'Queued') !== -1;
+    var editable = frm.is_new() || (can_configure && !is_waiting_for_worker);
     var config_fields = [
         'target_app_name', 'github_repo_url', 'github_token',
         'base_branch', 'branch_prefix', 'git_user_name', 'git_user_email',
@@ -799,6 +802,21 @@ function open_follow_up_dialog(frm) {
 }
 
 function start_agent(frm) {
+    function check_app() {
+        frappe.call({
+            method: 'ampower_koda.agent.api.get_target_app_state',
+            args: { request_name: frm.doc.name },
+            freeze: true,
+            callback: function (r) {
+                if (r.message.state === 'missing' || r.message.state === 'unfinished') {
+                    open_install_app_dialog(frm, r.message, do_start);
+                } else {
+                    do_start();
+                }
+            }
+        });
+    }
+
     function do_start() {
         frappe.call({
             method: 'ampower_koda.agent.api.start_agent',
@@ -818,10 +836,69 @@ function start_agent(frm) {
     }
 
     if (frm.is_dirty()) {
-        frm.save().then(do_start);
+        frm.save().then(check_app);
     } else {
-        do_start();
+        check_app();
     }
+}
+
+function open_install_app_dialog(frm, app, start_without_installing) {
+    var is_unfinished = app.state === 'unfinished';
+    var app_name = frm.doc.target_app_name.trim();
+    var escape = frappe.utils.escape_html;
+    var question = is_unfinished
+        ? __('The install of {0} is not finished. Finish it now?', [escape(app_name).bold()])
+        : __('{0} is not on this bench. Install it now?', [escape(app_name).bold()]);
+    var facts = [
+        [__('Repository'), frm.doc.github_repo_url],
+        [__('Branch'), frm.doc.base_branch || 'main'],
+        [__('Site'), frappe.boot.sitename]
+    ];
+    if (app.last_step) facts.push([__('Stopped at'), app.last_step]);
+    var dialog = new frappe.ui.Dialog({
+        title: is_unfinished ? __('Finish Installing the App') : __('Install the App'),
+        fields: [{
+            fieldtype: 'HTML',
+            options: '<p>' + question + '</p><p>'
+                + facts.map(function (fact) { return fact[0] + ': ' + escape(fact[1]); }).join('<br>')
+                + '</p><p>'
+                + __('This runs the code of the app on the server, restarts the bench and migrates the site. The site is not available during the restart.')
+                + '</p><p>'
+                + (app.reinstalls
+                    ? __('This site already lists the app, so it is installed again. Changes made on this site to records that come with the app can be overwritten. If the app works, choose Start Without Installing.') + '</p><p>'
+                    : '')
+                + __('The request does not start by itself. Click Start Agent again when the app is installed.')
+                + '</p>'
+        }],
+        primary_action_label: is_unfinished ? __('Finish Install') : __('Install'),
+        primary_action: function () {
+            frappe.call({
+                method: 'ampower_koda.agent.api.install_target_app',
+                args: { request_name: frm.doc.name },
+                freeze: true,
+                callback: function (r) {
+                    dialog.hide();
+                    frappe.show_alert({ message: r.message.message, indicator: 'blue' });
+                    reconnect_until_installed(frm);
+                }
+            });
+        },
+        secondary_action_label: is_unfinished ? __('Start Without Installing') : __('Cancel'),
+        secondary_action: function () {
+            dialog.hide();
+            if (is_unfinished) start_without_installing();
+        }
+    });
+    dialog.show();
+}
+
+function reconnect_until_installed(frm) {
+    // The restart cuts the realtime connection. The browser gives up on it when the site is not back at once.
+    clearInterval(frm._install_reconnect);
+    frm._install_reconnect = setInterval(function () {
+        var socket = frappe.realtime.socket;
+        if (socket && !socket.connected) socket.connect();
+    }, 5000);
 }
 
 function execute_existing_plan(frm) {
@@ -1196,6 +1273,23 @@ function setup_realtime_listeners(frm) {
 
     frappe.realtime.on('agent_progress', function (data) {
         if (!data || data.request_name !== frm.doc.name) return;
+        frm.reload_doc();
+    });
+
+    frappe.realtime.on('koda_app_install', function (data) {
+        if (!data || data.request_name !== frm.doc.name) return;
+        if (data.state === 'running') {
+            frappe.show_alert({ message: frappe.utils.escape_html(data.message), indicator: 'blue' });
+            return;
+        }
+        clearInterval(frm._install_reconnect);
+        var titles = { done: __('App installed'), restart: __('Restart the bench'), failed: __('App not installed') };
+        var colors = { done: 'green', restart: 'orange', failed: 'red' };
+        frappe.msgprint({
+            title: titles[data.state],
+            message: frappe.utils.escape_html(data.message),
+            indicator: colors[data.state]
+        });
         frm.reload_doc();
     });
 
