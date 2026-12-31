@@ -19,9 +19,10 @@ from ampower_koda.agent import tools as agent_tools
 from ampower_koda.agent import render_check, verification
 from ampower_koda.agent.checkpoint import ExecutionJournal, restore_checkpoint, cleanup_temporaries
 from ampower_koda.agent.run_control import (
-    managed_job, current_run, check_active, set_request_value, run_context, RunStopped,
+    managed_job, current_run, check_active, refuse_other_app, set_request_value, run_context, RunStopped,
 )
 from ampower_koda.agent.graph import _get_bench_env, _message_content_to_str
+from ampower_koda.agent.app_lock import app_in_use
 from ampower_koda.agent.git_ops import (
     KODA_CLEAN_EXCLUDES,
     branch_exists,
@@ -30,6 +31,7 @@ from ampower_koda.agent.git_ops import (
     get_repo_root,
     get_current_branch,
     ignored_regression_tests,
+    make_importable,
     run_git,
     run_git_stdout,
     create_branch,
@@ -330,12 +332,14 @@ def validate_target_app(app_name: str) -> str:
             f"App '{app_name}' is not on this bench. "
             f"Available apps: {', '.join(available) or '(none)'}."
         )
+    make_importable(app_name)
     return app_name
 
 
 def _get_doc_config(request_name: str) -> dict:
     """Load the Agent Request document and return config needed for the graph state."""
     doc = frappe.get_doc(DOCTYPE_NAME, request_name)
+    refuse_other_app(doc.target_app_name)
     settings = frappe.get_single("Agent Settings")
 
     if not settings.enable_ai_agent:
@@ -844,7 +848,8 @@ def run_context_suggestion(request_name: str, query: str, token: str, user: str)
     payload = {"request_name": request_name, "token": token}
     try:
         doc = frappe.get_doc(DOCTYPE_NAME, request_name)
-        payload["suggestions"] = koda_core.suggest_context(doc.target_app_name, query)
+        with app_in_use((doc.target_app_name or "").strip()):
+            payload["suggestions"] = koda_core.suggest_context(doc.target_app_name, query)
     except Exception as e:
         log_agent_error("Agent Task Suggestion Error", frappe.get_traceback())
         payload["error"] = str(e)
@@ -1256,6 +1261,7 @@ def run_selected_bench_commands(request_name: str, commands: list, previous_stat
     try:
         # The API checked the checkout when queuing; it may have moved since.
         doc = frappe.get_doc(DOCTYPE_NAME, request_name)
+        refuse_other_app(doc.target_app_name)
         refused = bench_branch_refusal(
             (doc.target_app_name or "").strip(), doc.branch_name,
             allowed=((doc.base_branch or "main").strip(),),

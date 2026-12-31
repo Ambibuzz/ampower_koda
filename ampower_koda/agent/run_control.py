@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import frappe
 
+from ampower_koda.agent.app_lock import AppBeingInstalled, AppBeingRemoved, app_in_use, no_app_install, target_app
+
 DOCTYPE = "Agent Request"
 
 
@@ -46,6 +48,8 @@ class ActiveRun:
     deadline: float
     journal: object = None
     checked_at: float = float("-inf")
+    #: The app this run keeps on the bench. None outside a managed job.
+    locked_app: str | None = None
 
 
 def current_run():
@@ -111,6 +115,19 @@ def job_limit_stops_run():
         signal.signal(signal.SIGALRM, previous_handler)
 
 
+def refuse_other_app(app_name: str) -> None:
+    """Stop before work in an app other than the one this run has locked: a removal could take it away."""
+    run = current_run()
+    if run is None or run.locked_app is None:
+        return
+    app_name = (app_name or "").strip()
+    if app_name != run.locked_app:
+        raise ValueError(
+            f"The request's target app was changed from '{run.locked_app}' to '{app_name}' while this job was "
+            "starting. Nothing was changed. Start it again."
+        )
+
+
 def set_request_value(request_name: str, values, value=None, **kwargs):
     """Conditional writes keep cancelled/obsolete workers from relabelling a run."""
     run = current_run()
@@ -119,6 +136,19 @@ def set_request_value(request_name: str, values, value=None, **kwargs):
         check_active()
         filters = {"name": request_name, "agent_run_id": run.run_id, "status": ["!=", "Cancelled"]}
     return frappe.db.set_value(DOCTYPE, filters, values, value, **kwargs)
+
+
+def _record_stop(request_name: str, status: str, message: str) -> None:
+    """Show why the current run ended, unless a newer run owns the request."""
+    try:
+        set_request_value(request_name, {"status": status, "error_log": message})
+        frappe.db.commit()
+        owner = frappe.db.get_value(DOCTYPE, request_name, "owner") or "Administrator"
+        check_active()
+        frappe.publish_realtime("agent_progress", {"request_name": request_name,
+            "status": status, "message": message}, user=owner)
+    except RunStopped:
+        pass
 
 
 def managed_job(fn):
@@ -130,23 +160,20 @@ def managed_job(fn):
         with run_context(request_name, run_id, run_timeout):
             try:
                 check_active()
-                return fn(request_name, *args, **kwargs)
+                app_name = target_app(request_name)
+                with app_in_use(app_name):
+                    current_run().locked_app = app_name
+                    return fn(request_name, *args, **kwargs)
             except RunStopped:
                 return
+            except AppBeingRemoved as exc:
+                _record_stop(request_name, stopped_status(fn.__name__), str(exc))
+                return
             except RunDeadline as exc:
-                try:
-                    message = str(exc) if current_run().journal else (
-                        "Worker time budget reached. Retry this phase; "
-                        "execution has not produced a resumable checkpoint.")
-                    status = stopped_status(fn.__name__)
-                    set_request_value(request_name, {"status": status, "error_log": message})
-                    frappe.db.commit()
-                    owner = frappe.db.get_value(DOCTYPE, request_name, "owner") or "Administrator"
-                    check_active()
-                    frappe.publish_realtime("agent_progress", {"request_name": request_name,
-                        "status": status, "message": message}, user=owner)
-                except RunStopped:
-                    pass
+                message = str(exc) if current_run().journal else (
+                    "Worker time budget reached. Retry this phase; "
+                    "execution has not produced a resumable checkpoint.")
+                _record_stop(request_name, stopped_status(fn.__name__), message)
                 return
     return wrapped
 
@@ -167,6 +194,7 @@ def enqueue_job(method: str, *, request_name: str, queue="default", timeout=WORK
         values["execution_checkpoint"] = ""
     frappe.db.set_value(DOCTYPE, request_name, values)
     frappe.db.commit()
+    _stop_if_bench_is_changing(request_name, run_id, stopped_status(method.rpartition(".")[2]))
     try:
         job = frappe.enqueue(method, queue=queue, timeout=timeout, job_id=run_id,
                              request_name=request_name, run_id=run_id, run_timeout=timeout, **kwargs)
@@ -187,6 +215,19 @@ def enqueue_job(method: str, *, request_name: str, queue="default", timeout=WORK
         if status == "Cancelled":
             stop_job(str(job_id))
     return job
+
+
+def _stop_if_bench_is_changing(request_name: str, run_id: str, status: str) -> None:
+    """Called once the request's new run is committed, so that a removal or an install starting later sees it."""
+    try:
+        with no_app_install(wait=0), app_in_use(target_app(request_name)):
+            return
+    except (AppBeingInstalled, AppBeingRemoved) as exc:
+        frappe.db.set_value(DOCTYPE, {"name": request_name, "agent_run_id": run_id,
+                                     "status": ["!=", "Cancelled"]},
+                            {"status": status, "error_log": str(exc)})
+        frappe.db.commit()
+        frappe.throw(str(exc))
 
 
 def stop_job(job_id: str) -> None:

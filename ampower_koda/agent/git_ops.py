@@ -3,9 +3,14 @@
 
 import base64
 import hashlib
+import importlib
+import importlib.util
 import os
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
 import requests as http_requests
 
 import frappe
@@ -44,6 +49,28 @@ def worktree_signature(repo_root: str) -> str:
     return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
 
 
+def bench_apps_dir() -> str:
+    """The bench's ``apps`` folder."""
+    return os.path.dirname(os.path.dirname(frappe.get_app_path("frappe")))
+
+
+def make_importable(app_name: str) -> None:
+    """Let this process import an app that was added to the bench after the process started.
+
+    Python reads the installed apps' paths only at startup, so workers and web
+    processes that were already running cannot find a newer app by themselves.
+    """
+    if not app_name.isidentifier() or app_name in sys.modules:
+        return
+    spec = importlib.util.find_spec(app_name)
+    if spec and spec.origin:
+        return
+    app_folder = os.path.join(bench_apps_dir(), app_name)
+    if os.path.isfile(os.path.join(app_folder, app_name, "__init__.py")):
+        sys.path.append(app_folder)
+        importlib.invalidate_caches()
+
+
 def get_repo_root(app_name: str) -> str:
     """
     Identifies the root directory of the Git repository for a given app. 
@@ -51,6 +78,7 @@ def get_repo_root(app_name: str) -> str:
     """
     if not app_name:
         frappe.throw("Target App Name is required")
+    make_importable(app_name)
     app_path = frappe.get_app_path(app_name)
     return os.path.dirname(app_path)
 
@@ -96,7 +124,7 @@ def _token_env(token: str) -> tuple[dict, tuple[str, ...]]:
 
 
 def run_git(cmd: list[str], cwd: str | None = None, *, env: dict | None = None,
-            secrets=()) -> tuple[bool, str]:
+            secrets=(), timeout: int = 120) -> tuple[bool, str]:
     """
     Executes a Git command in the specified directory.
     Returns a success flag and the combined output of the command.
@@ -108,7 +136,7 @@ def run_git(cmd: list[str], cwd: str | None = None, *, env: dict | None = None,
             cwd=cwd,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=timeout,
             env=env,
         )
         out = ((result.stdout or "").strip() + "\n" + (result.stderr or "").strip()).strip()
@@ -134,6 +162,118 @@ def _parse_github_repo(url: str) -> tuple[str, str] | None:
     if m:
         return m.group(1), m.group(2)
     return None
+
+
+def github_access_problem(repo_url: str, token: str) -> str:
+    """Why this URL and token cannot be used with GitHub, or "" when they look usable."""
+    if not repo_url:
+        return "GitHub URL not provided"
+
+    token = (token or "").strip()
+    if not token:
+        return "GitHub token not provided in the Agent Request"
+
+    # Safety check: if it looks like a URL, it's definitely not a token
+    if token.startswith("http"):
+        # Help the user by pointing out the likely mistake
+        return (
+            f"Invalid GitHub token: The token field seems to contain a URL ('{redact(token[:30])}...'). "
+            "Please ensure you enter a valid Personal Access Token (PAT) in the 'GitHub Token' field."
+        )
+
+    if not _parse_github_repo(repo_url):
+        return f"Invalid GitHub URL: {redact(repo_url)}"
+    return ""
+
+
+def is_checkout_of(folder: str, repo_url: str) -> bool:
+    """True if one of the remotes of the git checkout in ``folder`` is this GitHub repository."""
+    wanted = _parse_github_repo(repo_url)
+    if not wanted or not os.path.exists(os.path.join(folder, ".git")):
+        return False
+    ok, out = run_git_stdout(["config", "--get-regexp", r"^remote\..*\.url$"], cwd=folder)
+    if not ok:
+        return False
+    wanted = tuple(part.lower() for part in wanted)
+    for line in out.splitlines():
+        remote_url = _URL_CREDENTIALS.sub(r"\1", line.partition(" ")[2].strip())
+        found = _parse_github_repo(remote_url)
+        if found and tuple(part.lower() for part in found) == wanted:
+            return True
+    return False
+
+
+#: A full clone of a large app takes longer than other git commands.
+CLONE_TIMEOUT = 600
+
+
+def clone_app(app_name: str, repo_url: str, token: str, base_branch: str) -> tuple[bool, str]:
+    """Clone the app's GitHub repository into the bench's ``apps`` folder.
+
+    The clone is made in a temporary folder and moved into place only once it
+    is complete and contains the app. The token is given to git alone: it is
+    not saved in the clone.
+    """
+    problem = github_access_problem(repo_url, token)
+    if problem:
+        return False, problem
+    owner, repo = _parse_github_repo(repo_url)
+
+    destination = os.path.join(bench_apps_dir(), app_name)
+    if os.path.lexists(destination):
+        return False, f"{destination} already exists"
+
+    env, secrets = _token_env(token.strip())
+    temporary = tempfile.mkdtemp(prefix=".koda-clone-", dir=bench_apps_dir())
+    checkout = os.path.join(temporary, app_name)
+    try:
+        ok, out = run_git(
+            ["clone", "--quiet", f"--branch={base_branch}", f"https://github.com/{owner}/{repo}.git", checkout],
+            cwd=temporary, env=env, secrets=secrets, timeout=CLONE_TIMEOUT,
+        )
+        if not ok:
+            return False, f"Could not clone branch '{base_branch}' of {owner}/{repo}: {out}"
+
+        if not os.path.isfile(os.path.join(checkout, app_name, "hooks.py")):
+            found = [name for name in sorted(os.listdir(checkout))
+                     if os.path.isfile(os.path.join(checkout, name, "hooks.py"))]
+            hint = f" It contains: {', '.join(found)}." if found else " It is not a Frappe app."
+            return False, f"{owner}/{repo} does not contain an app named '{app_name}'.{hint}"
+
+        os.rename(checkout, destination)
+        return True, destination
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
+def update_checkout(folder: str, repo_url: str, token: str, branch: str) -> str:
+    """Bring the checked-out ``branch`` up to date with GitHub. Returns why that cannot be done, or "".
+
+    The branch is only ever moved forward: local commits are never dropped.
+    The caller has checked the URL and token, and that ``branch`` is checked
+    out without changes.
+    """
+    owner, repo = _parse_github_repo(repo_url)
+    env, secrets = _token_env(token.strip())
+    # By URL: the remote that matches the repository can have any name.
+    ok, out = run_git(
+        ["fetch", "--quiet", "--no-tags", f"https://github.com/{owner}/{repo}.git", f"refs/heads/{branch}"],
+        cwd=folder, env=env, secrets=secrets, timeout=CLONE_TIMEOUT,
+    )
+    if not ok:
+        return f"Could not get branch '{branch}' of {owner}/{repo} to compare it with: {out}"
+
+    ok, out = run_git_stdout(["rev-list", "--left-right", "--count", "HEAD...FETCH_HEAD"], cwd=folder)
+    if not ok:
+        return f"Could not compare branch '{branch}' with GitHub."
+    only_here, only_on_github = (int(count) for count in out.split())
+    if only_here:
+        return f"Its branch '{branch}' has {only_here} commit(s) that are not on GitHub. Push them first."
+    if only_on_github:
+        ok, out = run_git(["merge", "--quiet", "--ff-only", "FETCH_HEAD"], cwd=folder)
+        if not ok:
+            return f"Could not update branch '{branch}' to the version on GitHub: {out}"
+    return ""
 
 
 def configure_git_identity(
@@ -226,31 +366,15 @@ def push_branch(app_name: str, branch_name: str, repo_url: str, token: str) -> t
     any returned output to prevent it from leaking into logs or
     realtime events.
     """
-    if not repo_url:
-        return False, "GitHub URL not provided"
-    
-    clean_token = (token or "").strip()
-    
-    if not clean_token:
-        return False, "GitHub token not provided in the Agent Request"
-
-    # Safety check: if it looks like a URL, it's definitely not a token
-    if clean_token.startswith("http"):
-        # Help the user by pointing out the likely mistake
-        return False, (
-            f"Invalid GitHub token: The token field seems to contain a URL ('{redact(clean_token[:30])}...'). "
-            "Please ensure you enter a valid Personal Access Token (PAT) in the 'GitHub Token' field."
-        )
-
-    parsed = _parse_github_repo(repo_url)
-    if not parsed:
-        return False, f"Invalid GitHub URL: {redact(repo_url)}"
-    owner, repo = parsed
+    problem = github_access_problem(repo_url, token)
+    if problem:
+        return False, problem
+    owner, repo = _parse_github_repo(repo_url)
 
     # The URL carries no credentials: the token goes in the environment.
     remote = f"https://github.com/{owner}/{repo}.git"
     root = get_repo_root(app_name)
-    env, secrets = _token_env(clean_token)
+    env, secrets = _token_env(token.strip())
     return run_git(["push", remote, branch_name], cwd=root, env=env, secrets=secrets)
 
 
